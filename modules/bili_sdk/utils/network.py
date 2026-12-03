@@ -241,6 +241,23 @@ lazy_settings: Dict[str, Dict[asyncio.AbstractEventLoop, Dict[str, Any]]] = {}
 client_settings: Dict[str, list] = {}
 selected_client: str = ""
 
+
+def _get_or_create_event_loop() -> asyncio.AbstractEventLoop:
+    """Return the current loop, creating one when the thread has none."""
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        try:
+            loop = asyncio.get_event_loop()
+        except RuntimeError:
+            loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(loop)
+
+    if loop.is_closed():
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+    return loop
+
 class RequestSettings:
     def __init__(self):
         self.__settings: dict = {
@@ -1072,7 +1089,7 @@ def get_client() -> BiliAPIClient:
     pool = session_pool.get(selected_client)
     if pool is None:
         raise ArgsException("未找到用户指定的请求客户端。")
-    loop = asyncio.get_event_loop()
+    loop = _get_or_create_event_loop()
     session = pool.get(loop)
     if session is None:
         kwargs = {}
@@ -1114,7 +1131,7 @@ def set_session(session: object) -> None:
     pool = session_pool.get(selected_client)
     if not pool:
         raise ArgsException("未找到用户指定的请求客户端。")
-    loop = asyncio.get_event_loop()
+    loop = _get_or_create_event_loop()
     session_pool[selected_client][loop] = sessions[selected_client](session=session)
 
 
@@ -1123,20 +1140,25 @@ def __clean() -> None:
     """
     程序退出清理操作。
     """
-    try:
-        loop = asyncio.get_event_loop()
-    except RuntimeError:
-        return
+    async def __close_client(client: BiliAPIClient) -> None:
+        await client.close()
 
-    async def __clean_task():
-        for _, pool in session_pool.items():
-            for _, client in pool.items():
-                await client.close()
-
-    if loop.is_closed():
-        loop.run_until_complete(__clean_task())
-    else:
-        loop.create_task(__clean_task())
+    for pool in session_pool.values():
+        for loop, client in list(pool.items()):
+            if loop.is_closed():
+                continue
+            try:
+                if loop.is_running():
+                    # The interpreter is shutting down; schedule on the loop that
+                    # owns the client instead of awaiting it from another loop.
+                    asyncio.run_coroutine_threadsafe(
+                        __close_client(client), loop
+                    )
+                else:
+                    loop.run_until_complete(__close_client(client))
+            except RuntimeError:
+                # A loop may stop between the state check and scheduling.
+                continue
 
 
 ################################################## END Session Management ##################################################
@@ -1624,7 +1646,7 @@ async def _get_spi_buvid() -> dict:
 """
 
 
-async def _active_buvid(buvid3: str, buvid4: str) -> dict:
+async def _active_buvid(buvid3: str, buvid4: str) -> str:
     MOD = 1 << 64
 
     def get_time_milli() -> int:
@@ -1926,6 +1948,8 @@ async def _active_buvid(buvid3: str, buvid4: str) -> dict:
     data = resp.json()
     if data["code"] != 0:
         raise ExClimbWuzhiException(data["code"], data["msg"])
+    # 返回本次激活使用的设备标识，调用方可持久化后复用，避免每次运行换设备指纹
+    return uuid
 
 
 async def _get_nav(credential: Optional[Credential] = None) -> dict:
@@ -2029,6 +2053,7 @@ async def _get_bili_ticket(credential: Optional[Credential] = None) -> str:
 
 __buvid3 = ""
 __buvid4 = ""
+__buvid_uuid = ""
 __bili_ticket = ""
 __bili_ticket_expires = 0
 __wbi_mixin_key = ""
@@ -2038,9 +2063,20 @@ def refresh_buvid() -> None:
     """
     刷新模块自动生成的 buvid3 和 buvid4
     """
-    global __buvid3, __buvid4
+    global __buvid3, __buvid4, __buvid_uuid
     __buvid3 = ""
     __buvid4 = ""
+    __buvid_uuid = ""
+
+
+def get_buvid_uuid() -> str:
+    """
+    获取自动生成 buvid 时使用的设备标识（`_uuid`）。
+
+    Returns:
+        str: 设备标识，尚未生成过时为空字符串。
+    """
+    return __buvid_uuid
 
 
 def refresh_bili_ticket() -> None:
@@ -2067,12 +2103,12 @@ async def get_buvid() -> Tuple[str, str]:
     Returns:
         Tuple[str, str]: 第 0 项为 buvid3，第 1 项为 buvid4。
     """
-    global __buvid3, __buvid4
+    global __buvid3, __buvid4, __buvid_uuid
     if __buvid3 == "" or __buvid4 == "":
         spi = await _get_spi_buvid()
         __buvid3 = spi["b_3"]
         __buvid4 = spi["b_4"]
-        await _active_buvid(__buvid3, __buvid4)
+        __buvid_uuid = await _active_buvid(__buvid3, __buvid4)
         request_log.dispatch(
             "ANTI_SPIDER",
             "反爬虫",

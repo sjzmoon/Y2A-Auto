@@ -14,25 +14,32 @@ import uuid
 import threading
 
 from datetime import datetime, timedelta
+from urllib.parse import urlparse
 from logging.handlers import RotatingFileHandler
 from flask import Flask, render_template, request, jsonify, redirect, url_for, flash, send_file, session, Response, stream_with_context
 from functools import wraps
 from flask_cors import CORS
 from PIL import Image, UnidentifiedImageError
 from werkzeug.security import safe_join
-from modules.youtube_handler import extract_video_urls_from_playlist
-from modules.utils import get_app_subdir
-from modules.config_manager import load_config, update_config, reset_specific_config
+from modules.youtube_handler import extract_video_urls_from_playlist, normalize_youtube_url
+from modules.utils import get_app_subdir, normalize_reasoning_effort
+from modules.config_manager import load_config, update_config, reset_specific_config, DEFAULT_CONFIG, AI_REASONING_EFFORT_KEYS
 from modules.whisper_languages import WHISPER_LANGUAGE_LIST
-from modules.task_manager import add_task, start_task, get_task, get_tasks_paginated, get_tasks_by_status, update_task, delete_task, force_upload_task, TASK_STATES, clear_all_tasks, retry_failed_tasks, register_task_updates_listener, unregister_task_updates_listener, resolve_cookie_file_path
+from modules.subtitle_style import normalize_hex_color
+from modules.task_manager import add_task, start_task, get_task, get_tasks_paginated, get_tasks_by_status, update_task, delete_task, force_upload_task, TASK_STATES, clear_all_tasks, retry_failed_tasks, is_metadata_translation_retryable, get_metadata_translation_retry_block_reason, retry_metadata_translation_task, register_task_updates_listener, unregister_task_updates_listener, resolve_cookie_file_path, request_task_cancel, _is_task_active, _TASK_SCHEDULING_LOCK
 from modules.acfun_auth import AcfunQrLoginSession
 from modules.bilibili_auth import BilibiliQrLoginSession
+from modules.bilibili_uploader import bilibili_submit_api_badge
 from queue import Empty
 from modules.youtube_monitor import youtube_monitor
 from modules.speech_pipeline_settings import (
     SPEECH_PIPELINE_CHECKBOXES,
     SPEECH_PIPELINE_FLOAT_FIELDS,
     SPEECH_PIPELINE_INT_FIELDS,
+)
+from modules.tag_presets import (
+    is_preset_tags_enabled,
+    normalize_preset_tags_config,
 )
 from modules.cookiecloud import (
     CookieCloudError,
@@ -58,6 +65,62 @@ from apscheduler.schedulers.background import BackgroundScheduler
 
 app = Flask(__name__)
 app.secret_key = os.urandom(24)  # 用于flash消息
+
+
+def _ensure_csrf_token() -> str:
+    token = session.get('csrf_token')
+    if not isinstance(token, str) or len(token) < 32:
+        token = secrets.token_urlsafe(32)
+        session['csrf_token'] = token
+    return token
+
+
+def _request_csrf_token() -> str:
+    return str(
+        request.headers.get('X-CSRF-Token')
+        or request.form.get('csrf_token')
+        or ((request.get_json(silent=True) or {}).get('csrf_token') if request.is_json else '')
+        or ''
+    )
+
+
+def _origin_is_same_site(origin: str | None) -> bool:
+    if not origin:
+        return True
+    if origin == 'null':
+        return False
+    try:
+        parsed = urlparse(origin)
+        request_host = (request.host_url or '').rstrip('/')
+        return bool(parsed.scheme and parsed.netloc and f'{parsed.scheme}://{parsed.netloc}'.rstrip('/') == request_host)
+    except Exception:
+        return False
+
+
+@app.before_request
+def _protect_cookie_state_changes():
+    if request.method not in ('POST', 'PUT', 'PATCH', 'DELETE'):
+        return None
+    # 外部扩展入口使用独立 Bearer Token，不依赖浏览器 Cookie。
+    if request.endpoint == 'add_task_via_extension':
+        return None
+    # 登录请求本身需要 token；未启用认证保护时不存在可利用的认证 Cookie，
+    # 保留旧版匿名本地表单兼容性。受保护会话则必须经过 login_required 后再校验。
+    if request.endpoint not in ('login', 'logout') and not session.get('logged_in'):
+        return None
+    origin = request.headers.get('Origin')
+    if origin and not _origin_is_same_site(origin):
+        return jsonify({'success': False, 'message': '请求来源校验失败。'}), 403
+    token = _request_csrf_token()
+    expected = session.get('csrf_token')
+    if not isinstance(expected, str) or not token or not secrets.compare_digest(expected, token):
+        return jsonify({'success': False, 'message': '安全校验失败，请刷新页面后重试。'}), 403
+    return None
+
+
+@app.context_processor
+def _inject_csrf_context():
+    return {'csrf_token': _ensure_csrf_token()}
 
 
 @app.context_processor
@@ -550,6 +613,15 @@ def _safe_join_task_dir(task_dir_real: str, *parts: str) -> str | None:
         return None
 
 
+TITLE_MATCH_MODES = ('any', 'all')
+
+
+def _normalize_title_match_mode(value) -> str:
+    """规范化标题关键词匹配方式，非法值回退 any（Issue #158）。"""
+    mode = str(value or '').strip().lower()
+    return mode if mode in TITLE_MATCH_MODES else 'any'
+
+
 def _get_cover_file_info(path: str):
     ext = os.path.splitext(str(path or ''))[1].lower()
     return ext, ALLOWED_COVER_EXTENSIONS.get(ext)
@@ -720,6 +792,228 @@ def _build_settings_progress_reporter(operation_id: str | None):
     return _report
 
 
+# 设置页表单字段白名单。
+# 必须与 templates/settings.html 中的控件保持一致：
+#   - 复选框若不在表单数据里就会被当作未勾选，所以"UI 有开关但漏登记"会让该开关永远无法关闭；
+#     反之"登记了但 UI 没有控件"会让该键在每次保存时被强制写成 off。
+#   - 数值字段用于类型归一化，非法值回退到 DEFAULT_CONFIG 中的默认值。
+# tests/test_settings_template_layout.py 会断言模板控件与这些集合一致。
+SETTINGS_CHECKBOX_FIELDS = list(dict.fromkeys([
+    'AUTO_MODE_ENABLED', 'TRANSLATE_TITLE', 'TRANSLATE_DESCRIPTION',
+    'UPLOAD_APPEND_REPOST_NOTICE', 'DELETE_DOWNLOAD_FILES_AFTER_UPLOAD',
+    'GENERATE_TAGS', 'YOUTUBE_UPLOADER_AS_FIRST_TAG', 'RECOMMEND_PARTITION',
+    'PRESET_TAGS_ENABLED',
+    'RECOMMEND_PARTITION_WITH_COVER', 'CONTENT_MODERATION_ENABLED',
+    'CONTENT_MODERATION_COVER_ENABLED',
+    'OPENAI_THINKING_ENABLED', 'SUBTITLE_OPENAI_THINKING_ENABLED', 'SUBTITLE_QC_THINKING_ENABLED',
+    'LOG_CLEANUP_ENABLED', 'DOWNLOAD_CLEANUP_ENABLED',
+    'SUBTITLE_TRANSLATION_ENABLED', 'SUBTITLE_EMBED_IN_VIDEO',
+    'SUBTITLE_KEEP_ORIGINAL', 'YOUTUBE_AUTO_GENERATED_SUBTITLES_ENABLED',
+    'YOUTUBE_PROXY_ENABLED', 'YOUTUBE_API_PROXY_ENABLED', 'password_protection_enabled',
+    'SPEECH_RECOGNITION_ENABLED',
+    'VAD_ENABLED',
+    'SUBTITLE_NORMALIZE_PUNCTUATION', 'SUBTITLE_FILTER_FILLER_WORDS',
+    'SUBTITLE_TIME_OFFSET_ENABLED', 'SUBTITLE_MIN_CUE_DURATION_ENABLED',
+    'SUBTITLE_MERGE_GAP_ENABLED', 'SUBTITLE_MIN_TEXT_LENGTH_ENABLED',
+    'SUBTITLE_MAX_LINE_LENGTH_ENABLED', 'SUBTITLE_MAX_LINES_ENABLED',
+    'SUBTITLE_QC_ENABLED',
+    'SUBTITLE_TEXT_BOLD', 'SUBTITLE_OUTLINE_ENABLED', 'SUBTITLE_SHADOW_ENABLED',
+    'SUBTITLE_BACKGROUND_ENABLED', 'VIDEO_HW_QUALITY_BOOST',
+    'FFMPEG_AUTO_DOWNLOAD', 'WHISPER_TRANSLATE',
+    'VIDEO_CUSTOM_PARAMS_ENABLED',
+    'VOXTRAL_DIARIZE', 'VOXTRAL_ENFORCE_MAX_DURATION',
+    'NOTIFY_ENABLED',
+    'NOTIFY_EVENT_TASK_ADDED',
+    'NOTIFY_EVENT_TASK_COMPLETED',
+    'NOTIFY_EVENT_TASK_FAILED',
+    'NOTIFY_EVENT_LOGIN_SUCCESS',
+    'NOTIFY_EVENT_LOGIN_LOCKED',
+    'NOTIFY_EVENT_QR_LOGIN_SUCCESS',
+    'NOTIFY_EVENT_QR_LOGIN_FAILED',
+    'NOTIFY_WECOM_ENABLED',
+    'NOTIFY_SERVERCHAN_ENABLED',
+    'NOTIFY_MESSAGE_PUSHER_ENABLED',
+    'COOKIECLOUD_ENABLED',
+    'COOKIECLOUD_ALLOW_PLAINTEXT_EXPORT',
+] + SPEECH_PIPELINE_CHECKBOXES))
+
+SETTINGS_INT_FIELDS = list(dict.fromkeys([
+    'MAX_CONCURRENT_TASKS', 'MAX_CONCURRENT_UPLOADS',
+    'LOG_CLEANUP_HOURS', 'LOG_CLEANUP_INTERVAL',
+    'DOWNLOAD_CLEANUP_HOURS', 'DOWNLOAD_CLEANUP_INTERVAL',
+    'SUBTITLE_BATCH_SIZE', 'SUBTITLE_MAX_RETRIES',
+    'SUBTITLE_RETRY_DELAY', 'SUBTITLE_MAX_WORKERS', 'YOUTUBE_DOWNLOAD_THREADS',
+    'YOUTUBE_DOWNLOAD_MAX_HEIGHT',
+    'LOGIN_MAX_FAILED_ATTEMPTS', 'LOGIN_LOCKOUT_MINUTES', 'LOGIN_SESSION_TIMEOUT_MINUTES',
+    'AI_FAILOVER_TIMEOUT_SECONDS',
+    'VAD_SILERO_MIN_SPEECH_MS', 'VAD_SILERO_MIN_SILENCE_MS', 'VAD_SILERO_MAX_SPEECH_S',
+    'VAD_SILERO_SPEECH_PAD_MS',
+    'SUBTITLE_QC_SAMPLE_MAX_ITEMS', 'SUBTITLE_QC_MAX_CHARS',
+    'SUBTITLE_QC_TIMEOUT_SECONDS',
+    'SUBTITLE_MIN_TEXT_LENGTH',
+    'WHISPER_MAX_WORKERS', 'WHISPER_MAX_RETRIES',
+] + list(SPEECH_PIPELINE_INT_FIELDS)))
+
+SETTINGS_FLOAT_FIELDS = list(dict.fromkeys([
+    'VAD_SILERO_THRESHOLD',
+    'SUBTITLE_TIME_OFFSET_S', 'SUBTITLE_MIN_CUE_DURATION_S', 'SUBTITLE_MERGE_GAP_S',
+    'SUBTITLE_QC_THRESHOLD',
+    'WHISPER_RETRY_DELAY_S', 'AUDIO_CHUNK_WINDOW_S', 'AUDIO_CHUNK_OVERLAP_S',
+    'VAD_MERGE_GAP_S', 'VAD_MIN_SEGMENT_S', 'VAD_MAX_SEGMENT_S_FOR_SPLIT',
+    'SUBTITLE_FONT_SIZE_SCALE', 'SUBTITLE_MARGIN_V_SCALE',
+    'SUBTITLE_OUTLINE_SCALE', 'SUBTITLE_SHADOW_SCALE',
+    'SUBTITLE_BACKGROUND_OPACITY', 'VIDEO_QUALITY_VALUE',
+] + list(SPEECH_PIPELINE_FLOAT_FIELDS)))
+
+# 同一个键不得同时出现在整数与浮点白名单里：整数分支先执行，会把 "15.5"
+# 判为非法并回退成默认值，随后浮点分支再处理，导致小数精度被静默丢弃。
+# 用显式 raise 而非 assert：assert 在 python -O 下会被整体剥离，这条不变量
+# 就会悄悄失效。此处也不另写守卫测试——一旦交叉，import 期即抛错，
+# 测试文件根本收集不到，那种测试永远不可能失败。错误信息里带冲突键名。
+_NUMERIC_WHITELIST_OVERLAP = sorted(set(SETTINGS_INT_FIELDS) & set(SETTINGS_FLOAT_FIELDS))
+if _NUMERIC_WHITELIST_OVERLAP:
+    raise RuntimeError(f'数值白名单存在交叉：{_NUMERIC_WHITELIST_OVERLAP}')
+
+# 此前 SUBTITLE_MAX_LINE_LENGTH / SUBTITLE_MAX_LINES 在模板中用 hidden 钉死为
+# 999 / 1，与 DEFAULT_CONFIG 的 42 / 2 分叉：全新安装（从未保存过设置页）用 42/2，
+# 一旦保存过设置页就变成「永不换行的单行字幕」，同一版本出现两种换行格式。
+# 现已改为设置页真实控件，钉死表保留为空以维持 _settings_fallback_default 的
+# 统一语义（回退值一律取 DEFAULT_CONFIG）。
+_PINNED_SETTINGS_DEFAULTS = {}
+
+# 数值范围校验表：(键, 下限, 上限)。表里有两类键，都有防御价值：
+# 1. 设置页有数值控件的键 —— 浏览器原生校验只在「值违反控件 min/max」时挡住提交，
+#    而多数控件只写了 min 没写 max（分片窗口、最大片段、语音覆盖率等），
+#    直接 POST、旧标签页或脚本提交都能绕过，服务端必须再拦一次；
+# 2. 设置页没有控件的键（VAD_MIN_SEGMENT_S / WHISPER_* / SUBTITLE_QC_* 等）——
+#    它们没有 UI 入口，但 /settings 用 request.form.to_dict() 接收任意键名，
+#    键集合不受模板限制，同一个 POST 依然能写坏配置
+#    （SUBTITLE_QC_MIN_COVERAGE_RATIO > 1 会让质检覆盖率维度恒失败、字幕永不烧录）。
+# 越界或非法值一律回退 DEFAULT_CONFIG，并汇总成一条用户可见的提示，
+# 见 _format_settings_revert_message —— 不允许「值被改掉却提示保存成功」。
+SETTINGS_RANGE_GUARDS = (
+    ('VAD_MAX_SEGMENT_S', 10.0, 120.0),      # 下限与设置页控件 min=10 对齐
+    ('AUDIO_CHUNK_WINDOW_S', 5.0, 120.0),    # 下限与设置页控件 min=5 对齐
+    ('AUDIO_CHUNK_OVERLAP_S', 0.0, 5.0),
+    ('VAD_MIN_SEGMENT_S', 0.0, 5.0),
+    ('VAD_MERGE_GAP_S', 0.0, 5.0),
+    ('VAD_MAX_SEGMENT_S_FOR_SPLIT', 5.0, 120.0),
+    ('VAD_MIN_SPEECH_COVERAGE_RATIO', 0.0, 1.0),
+    ('SUBTITLE_MAX_LINE_LENGTH', 10.0, 200.0),
+    ('SUBTITLE_MAX_LINES', 1.0, 5.0),
+    ('SUBTITLE_MAX_CUE_DURATION_S', 1.0, 30.0),
+    ('SUBTITLE_MAX_CPS', 5.0, 60.0),
+    ('SUBTITLE_TRANSLATION_MAX_CHARS_PER_BATCH', 200.0, 20000.0),
+    ('WHISPER_TEMPERATURE', 0.0, 1.0),
+    ('WHISPER_NO_SPEECH_THRESHOLD', 0.0, 1.0),
+    # 质检时间轴阈值：modules/subtitle_qc.py 直接采信这三个键，超出物理含义的值
+    # （覆盖率比值 > 1、负的空档秒数）会让整条质检线恒失败，必须挡在配置层。
+    ('SUBTITLE_QC_MIN_COVERAGE_RATIO', 0.0, 1.0),
+    ('SUBTITLE_QC_MAX_GAP_S', 1.0, 3600.0),
+    ('SUBTITLE_QC_MAX_CPS', 1.0, 200.0),
+    # 烧录字幕外观（倍率型，越界回退默认）
+    ('SUBTITLE_FONT_SIZE_SCALE', 0.5, 2.0),
+    ('SUBTITLE_MARGIN_V_SCALE', 0.5, 2.0),
+    ('SUBTITLE_OUTLINE_SCALE', 0.0, 3.0),
+    ('SUBTITLE_SHADOW_SCALE', 0.0, 3.0),
+    ('SUBTITLE_BACKGROUND_OPACITY', 0.0, 1.0),
+    # 编码质量（manual 模式下的 CRF/CQ/QP）
+    ('VIDEO_QUALITY_VALUE', 0.0, 51.0),
+)
+
+# 回退提示里的中文名称（取自设置页控件文案），仅用于让用户看懂被改了哪一项。
+SETTINGS_GUARD_LABELS = {
+    'VAD_MAX_SEGMENT_S': '最大片段（秒）',
+    'AUDIO_CHUNK_WINDOW_S': '分片窗口（秒）',
+    'AUDIO_CHUNK_OVERLAP_S': '分片重叠（秒）',
+    'VAD_MIN_SEGMENT_S': '最短语音段（秒）',
+    'VAD_MERGE_GAP_S': '语音段合并间隔（秒）',
+    'VAD_MAX_SEGMENT_S_FOR_SPLIT': '切片上限（秒）',
+    'VAD_MIN_SPEECH_COVERAGE_RATIO': '最低语音覆盖率',
+    'SUBTITLE_MAX_LINE_LENGTH': '每行最大字符数',
+    'SUBTITLE_MAX_LINES': '最大行数',
+    'SUBTITLE_MAX_CUE_DURATION_S': '单条字幕最长时长（秒）',
+    'SUBTITLE_MAX_CPS': '字幕最大每秒字符数',
+    'SUBTITLE_TRANSLATION_MAX_CHARS_PER_BATCH': '翻译单批最大字符数',
+    'WHISPER_TEMPERATURE': 'Whisper 解码温度',
+    'WHISPER_NO_SPEECH_THRESHOLD': 'Whisper 无语音判定阈值',
+    'SUBTITLE_QC_MIN_COVERAGE_RATIO': '质检最低覆盖率',
+    'SUBTITLE_QC_MAX_GAP_S': '质检最大空档（秒）',
+    'SUBTITLE_QC_MAX_CPS': '质检最大每秒字符数',
+    'AI_FAILOVER_TIMEOUT_SECONDS': 'AI 故障转移超时（秒）',
+    'SUBTITLE_QC_TIMEOUT_SECONDS': '字幕质检接口超时（秒）',
+    'SUBTITLE_MAX_LINE_LENGTH_ENABLED': '每行最大字符数开关',
+    'SUBTITLE_MAX_LINES_ENABLED': '最大行数开关',
+    # 烧录字幕外观（倍率型）
+    'SUBTITLE_FONT_SIZE_SCALE': '字幕字号倍率',
+    'SUBTITLE_MARGIN_V_SCALE': '字幕垂直边距倍率',
+    'SUBTITLE_OUTLINE_SCALE': '字幕描边倍率',
+    'SUBTITLE_SHADOW_SCALE': '字幕阴影倍率',
+    'SUBTITLE_BACKGROUND_OPACITY': '字幕背景不透明度',
+    # 编码质量
+    'VIDEO_QUALITY_VALUE': '画质数值（CRF/CQ/QP）',
+}
+
+
+def _settings_fallback_default(field, fallback=1):
+    """非法数值的回退值统一取 DEFAULT_CONFIG，避免与页面展示的默认值不一致。
+
+    回退值一律来自 DEFAULT_CONFIG（_PINNED_SETTINGS_DEFAULTS 当前为空表，
+    它一旦非空就会让某些键的回退值与 DEFAULT_CONFIG 分叉，历史上 999/1 的
+    字幕换行就是这样写进来的）；DEFAULT_CONFIG 里没有的键才用 fallback 兜底。
+    """
+    if field in _PINNED_SETTINGS_DEFAULTS:
+        return _PINNED_SETTINGS_DEFAULTS[field]
+    if field in DEFAULT_CONFIG:
+        return DEFAULT_CONFIG[field]
+    return fallback
+
+
+def _format_guard_bound(value) -> str:
+    """把 guard 边界格式化成展示文本：整数边界不显示小数点（10 而不是 10.0）。"""
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError):
+        return str(value)
+    if numeric.is_integer():
+        return str(int(numeric))
+    return f'{numeric:g}'
+
+
+def _format_guard_range(guard_min, guard_max) -> str:
+    """把 guard 区间格式化成「下限–上限」文本。"""
+    return f'{_format_guard_bound(guard_min)}–{_format_guard_bound(guard_max)}'
+
+
+def _guard_bounds(key):
+    """取 SETTINGS_RANGE_GUARDS 中某键的 (下限, 上限)；未登记时返回 (None, None)。"""
+    for guard_key, guard_min, guard_max in SETTINGS_RANGE_GUARDS:
+        if guard_key == key:
+            return guard_min, guard_max
+    return None, None
+
+
+def _format_settings_revert_message(reverts: list) -> str:
+    """汇总本轮回退项，生成用户可见的提示文本。
+
+    每条包含：中文名（配置键）、提交值、最终生效值、允许范围 / 交叉约束说明。
+    """
+    parts = []
+    for item in reverts:
+        key = str(item.get('key') or '')
+        label = SETTINGS_GUARD_LABELS.get(key, key)
+        prefix = key if label == key else f'{label}（{key}）'
+        text = f'{prefix}：提交 {item.get("submitted")} → 生效 {item.get("applied")}'
+        if item.get('allowed'):
+            text += f'，允许 {item["allowed"]}'
+        if item.get('note'):
+            text += f'；{item["note"]}'
+        parts.append(text)
+    if not parts:
+        return ''
+    return '以下设置项超出允许范围，已回退后再保存：' + '；'.join(parts) + '。'
+
+
 def _perform_settings_save(form_data: dict, uploads: dict, operation_id: str | None = None) -> dict:
     form_data = dict(form_data or {})
     uploads = uploads or {}
@@ -743,6 +1037,33 @@ def _perform_settings_save(form_data: dict, uploads: dict, operation_id: str | N
         report('saving_config', '正在保存配置', '正在校验并写入设置。')
         form_data.pop('save_operation_id', None)
 
+        # 本轮回退记录：键 / 提交值 / 生效值 / 允许范围。所有「值被改掉」的分支都要登记，
+        # 保存成功后统一追加一条 warning 消息，避免用户只看到「配置已成功保存」。
+        reverts: list = []
+        revert_index: dict = {}
+        guard_keys = {key for key, _, _ in SETTINGS_RANGE_GUARDS}
+
+        def remember_revert(key, submitted, applied, allowed=None, note=''):
+            """登记一次回退；同一键只保留首条提交值，生效值取最后一次。"""
+            item = revert_index.get(key)
+            if item is None:
+                item = {
+                    'key': key,
+                    'submitted': submitted,
+                    'applied': applied,
+                    'allowed': allowed,
+                    'note': note,
+                }
+                revert_index[key] = item
+                reverts.append(item)
+            else:
+                item['applied'] = applied
+                if allowed and not item.get('allowed'):
+                    item['allowed'] = allowed
+                if note and not item.get('note'):
+                    item['note'] = note
+            return item['applied']
+
         new_password = form_data.get('new_password')
         confirm_password = form_data.get('confirm_password')
         if new_password:
@@ -754,62 +1075,21 @@ def _perform_settings_save(form_data: dict, uploads: dict, operation_id: str | N
         form_data.pop('new_password', None)
         form_data.pop('confirm_password', None)
 
-        checkboxes = [
-            'AUTO_MODE_ENABLED', 'TRANSLATE_TITLE', 'TRANSLATE_DESCRIPTION',
-            'UPLOAD_APPEND_REPOST_NOTICE',
-            'GENERATE_TAGS', 'YOUTUBE_UPLOADER_AS_FIRST_TAG', 'RECOMMEND_PARTITION',
-            'RECOMMEND_PARTITION_WITH_COVER', 'CONTENT_MODERATION_ENABLED',
-            'OPENAI_THINKING_ENABLED', 'SUBTITLE_OPENAI_THINKING_ENABLED', 'SUBTITLE_QC_THINKING_ENABLED',
-            'LOG_CLEANUP_ENABLED', 'SUBTITLE_TRANSLATION_ENABLED', 'SUBTITLE_EMBED_IN_VIDEO',
-            'SUBTITLE_KEEP_ORIGINAL', 'YOUTUBE_AUTO_GENERATED_SUBTITLES_ENABLED',
-            'YOUTUBE_PROXY_ENABLED', 'YOUTUBE_API_PROXY_ENABLED', 'password_protection_enabled',
-            'SPEECH_RECOGNITION_ENABLED',
-            'VAD_ENABLED',
-            'SUBTITLE_NORMALIZE_PUNCTUATION', 'SUBTITLE_FILTER_FILLER_WORDS',
-            'SUBTITLE_TIME_OFFSET_ENABLED', 'SUBTITLE_MIN_CUE_DURATION_ENABLED',
-            'SUBTITLE_MERGE_GAP_ENABLED', 'SUBTITLE_MIN_TEXT_LENGTH_ENABLED',
-            'SUBTITLE_MAX_LINE_LENGTH_ENABLED', 'SUBTITLE_MAX_LINES_ENABLED',
-            'SUBTITLE_QC_ENABLED',
-            'FFMPEG_AUTO_DOWNLOAD', 'WHISPER_TRANSLATE',
-            'VIDEO_CUSTOM_PARAMS_ENABLED',
-            'VOXTRAL_DIARIZE',
-            'NOTIFY_ENABLED',
-            'NOTIFY_EVENT_TASK_ADDED',
-            'NOTIFY_EVENT_TASK_COMPLETED',
-            'NOTIFY_EVENT_TASK_FAILED',
-            'NOTIFY_EVENT_LOGIN_SUCCESS',
-            'NOTIFY_EVENT_LOGIN_LOCKED',
-            'NOTIFY_EVENT_QR_LOGIN_SUCCESS',
-            'NOTIFY_EVENT_QR_LOGIN_FAILED',
-            'NOTIFY_WECOM_ENABLED',
-            'NOTIFY_SERVERCHAN_ENABLED',
-            'NOTIFY_MESSAGE_PUSHER_ENABLED',
-            'COOKIECLOUD_ENABLED',
-            'COOKIECLOUD_ALLOW_PLAINTEXT_EXPORT',
-        ]
-        for checkbox in SPEECH_PIPELINE_CHECKBOXES:
-            if checkbox not in checkboxes:
-                checkboxes.append(checkbox)
-        for checkbox in checkboxes:
+        for checkbox in SETTINGS_CHECKBOX_FIELDS:
             if checkbox not in form_data:
                 form_data[checkbox] = 'off'
 
-        numeric_fields = [
-            'MAX_CONCURRENT_TASKS', 'MAX_CONCURRENT_UPLOADS', 'LOG_CLEANUP_HOURS',
-            'LOG_CLEANUP_INTERVAL', 'SUBTITLE_BATCH_SIZE', 'SUBTITLE_MAX_RETRIES',
-            'SUBTITLE_RETRY_DELAY', 'SUBTITLE_MAX_WORKERS', 'YOUTUBE_DOWNLOAD_THREADS',
-            'YOUTUBE_DOWNLOAD_MAX_HEIGHT',
-            'LOGIN_MAX_FAILED_ATTEMPTS', 'LOGIN_LOCKOUT_MINUTES', 'LOGIN_SESSION_TIMEOUT_MINUTES',
-            'VAD_SILERO_MIN_SPEECH_MS',
-            'VAD_SILERO_MIN_SILENCE_MS', 'VAD_SILERO_MAX_SPEECH_S',
-            'VAD_SILERO_SPEECH_PAD_MS', 'VAD_MAX_SEGMENT_S',
-            'SUBTITLE_QC_SAMPLE_MAX_ITEMS', 'SUBTITLE_QC_MAX_CHARS',
-            'SUBTITLE_MIN_TEXT_LENGTH',
-            'WHISPER_MAX_WORKERS', 'WHISPER_MAX_RETRIES'
-        ]
-        for field in SPEECH_PIPELINE_INT_FIELDS:
-            if field not in numeric_fields:
-                numeric_fields.append(field)
+        for field in AI_REASONING_EFFORT_KEYS:
+            if field in form_data:
+                submitted_effort = form_data[field]
+                form_data[field] = normalize_reasoning_effort(submitted_effort)
+                if form_data[field] != str(submitted_effort).strip().lower():
+                    remember_revert(
+                        field, submitted_effort, form_data[field],
+                        allowed="auto / minimal / low / medium / high / xhigh",
+                    )
+
+        numeric_fields = SETTINGS_INT_FIELDS
         for field in numeric_fields:
             if field in form_data:
                 try:
@@ -820,43 +1100,56 @@ def _perform_settings_save(form_data: dict, uploads: dict, operation_id: str | N
                     form_data[field] = str(normalized_value)
                 except (ValueError, TypeError) as e:
                     logger.debug(f"整数转换失败 - field: {field}, value: {form_data[field]}, error: {e}")
-                    defaults = {
-                        'MAX_CONCURRENT_TASKS': 2,
-                        'MAX_CONCURRENT_UPLOADS': 1,
-                        'LOG_CLEANUP_HOURS': 168,
-                        'LOG_CLEANUP_INTERVAL': 24,
-                        'SUBTITLE_BATCH_SIZE': 5,
-                        'SUBTITLE_MAX_RETRIES': 3,
-                        'SUBTITLE_RETRY_DELAY': 5,
-                        'SUBTITLE_MAX_WORKERS': 2,
-                        'YOUTUBE_DOWNLOAD_THREADS': 4,
-                        'YOUTUBE_DOWNLOAD_MAX_HEIGHT': 1080,
-                        'LOGIN_MAX_FAILED_ATTEMPTS': 5,
-                        'LOGIN_LOCKOUT_MINUTES': 15,
-                        'LOGIN_SESSION_TIMEOUT_MINUTES': 30,
-                        'VAD_SILERO_MIN_SPEECH_MS': 300,
-                        'VAD_SILERO_MIN_SILENCE_MS': 320,
-                        'VAD_SILERO_MAX_SPEECH_S': 120,
-                        'VAD_SILERO_SPEECH_PAD_MS': 120,
-                        'VAD_MAX_SEGMENT_S': 15,
-                        'SUBTITLE_QC_SAMPLE_MAX_ITEMS': 80,
-                        'SUBTITLE_QC_MAX_CHARS': 9000
-                    }
-                    defaults.update(SPEECH_PIPELINE_INT_FIELDS)
-                    form_data[field] = str(defaults.get(field, 1))
+                    # AI_FAILOVER_TIMEOUT_SECONDS 必须回退到 8：若落到 1，它会处于合法的
+                    # 1–60 区间内，后续范围校验不会再纠正，稍慢的连接会被 1s 误判为宕机。
+                    _submitted_int = form_data[field]
+                    form_data[field] = str(_settings_fallback_default(field))
                     logger.debug(f"整数字段使用默认值 - field: {field}, value: {form_data[field]}")
+                    # 非数字提交在归一化阶段就被改掉，范围校验根本看不到它，
+                    # 所以对 guard 覆盖的键在这里补一条回退记录。
+                    if field in guard_keys:
+                        remember_revert(
+                            field, _submitted_int, form_data[field],
+                            allowed=_format_guard_range(*_guard_bounds(field)),
+                            note='不是有效数值',
+                        )
 
-        float_fields = [
-            'VAD_SILERO_THRESHOLD',
-            'SUBTITLE_TIME_OFFSET_S', 'SUBTITLE_MIN_CUE_DURATION_S', 'SUBTITLE_MERGE_GAP_S',
-            'SUBTITLE_QC_THRESHOLD',
-            'WHISPER_RETRY_DELAY_S', 'AUDIO_CHUNK_WINDOW_S', 'AUDIO_CHUNK_OVERLAP_S',
-            'VAD_MERGE_GAP_S', 'VAD_MIN_SEGMENT_S', 'VAD_MAX_SEGMENT_S_FOR_SPLIT'
-        ]
-        for field in SPEECH_PIPELINE_FLOAT_FIELDS:
-            if field not in float_fields:
-                float_fields.append(field)
-        for field in float_fields:
+        # AI_FAILOVER_TIMEOUT_SECONDS 范围校验：设置页声明 1–60 秒。
+        # 越界或非法（手工配置 / 直接 POST 负值）回退默认值，
+        # 避免 httpx 在创建客户端 / 请求时抛 timeout range error。
+        _fkey = 'AI_FAILOVER_TIMEOUT_SECONDS'
+        if _fkey in form_data:
+            try:
+                _fv = int(str(form_data[_fkey]).strip())
+            except (ValueError, TypeError):
+                _fv = None
+            if _fv is None or _fv < 1 or _fv > 60:
+                _fkey_default = _settings_fallback_default(_fkey)
+                logger.debug(f"{_fkey} 越界或非法，回退默认 {_fkey_default}: {form_data.get(_fkey)}")
+                _submitted_fkey = form_data[_fkey]
+                form_data[_fkey] = str(_fkey_default)
+                remember_revert(_fkey, _submitted_fkey, form_data[_fkey], allowed='1–60')
+
+        # SUBTITLE_QC_TIMEOUT_SECONDS 范围校验：设置页声明 10–600 秒。
+        # 越界或非法（手工配置 / 直接 POST 负值 / 非数字）回退默认值，
+        # 避免负值或超限值被透传给 httpx 客户端时抛 timeout range error。
+        _qc_timeout_key = 'SUBTITLE_QC_TIMEOUT_SECONDS'
+        if _qc_timeout_key in form_data:
+            try:
+                _qc_tv = int(str(form_data[_qc_timeout_key]).strip())
+            except (ValueError, TypeError):
+                _qc_tv = None
+            if _qc_tv is None or _qc_tv < 10 or _qc_tv > 600:
+                _qc_default = _settings_fallback_default(_qc_timeout_key)
+                logger.debug(f"{_qc_timeout_key} 越界或非法，回退默认 {_qc_default}: {form_data.get(_qc_timeout_key)}")
+                _submitted_qc_timeout = form_data[_qc_timeout_key]
+                form_data[_qc_timeout_key] = str(_qc_default)
+                remember_revert(
+                    _qc_timeout_key, _submitted_qc_timeout, form_data[_qc_timeout_key],
+                    allowed='10–600',
+                )
+
+        for field in SETTINGS_FLOAT_FIELDS:
             if field in form_data:
                 try:
                     original_value = form_data[field]
@@ -865,25 +1158,167 @@ def _perform_settings_save(form_data: dict, uploads: dict, operation_id: str | N
                     form_data[field] = str(float(original_value))
                 except (ValueError, TypeError) as e:
                     logger.debug(f"浮点数转换失败 - field: {field}, value: {form_data[field]}, error: {e}")
-                    float_defaults = {
-                        'VAD_SILERO_THRESHOLD': 0.55,
-                        'SUBTITLE_TIME_OFFSET_S': 0.0,
-                        'SUBTITLE_MIN_CUE_DURATION_S': 0.6,
-                        'SUBTITLE_MERGE_GAP_S': 0.3,
-                        'SUBTITLE_QC_THRESHOLD': 0.35,
-                        'WHISPER_RETRY_DELAY_S': 2.0,
-                        'AUDIO_CHUNK_WINDOW_S': 15.0,
-                        'AUDIO_CHUNK_OVERLAP_S': 0.4,
-                        'VAD_MERGE_GAP_S': 0.35,
-                        'VAD_MIN_SEGMENT_S': 0.8,
-                        'VAD_MAX_SEGMENT_S_FOR_SPLIT': 15.0,
-                    }
-                    float_defaults.update(SPEECH_PIPELINE_FLOAT_FIELDS)
-                    form_data[field] = str(float_defaults.get(field, 0.0))
+                    _submitted_float = form_data[field]
+                    form_data[field] = str(float(_settings_fallback_default(field, 0.0)))
                     logger.debug(f"浮点字段使用默认值 - field: {field}, value: {form_data[field]}")
+                    if field in guard_keys:
+                        remember_revert(
+                            field, _submitted_float, form_data[field],
+                            allowed=_format_guard_range(*_guard_bounds(field)),
+                            note='不是有效数值',
+                        )
+
+        # 表单可达数值键的范围校验 + 无控件数值键的防御性校验（表见 SETTINGS_RANGE_GUARDS）。
+        # 关于前端：settings-form 没有 novalidate，保存按钮是 <button type="submit">，
+        # 浏览器原生约束校验在 submit 事件派发之前执行（所以 event.preventDefault()
+        # 并不会跳过它，有 max 的控件确实拦得住越界值；不要因为这段注释曾经写错就删掉
+        # 模板里的 min/max）。真正的问题是覆盖面：多数控件只声明 min（分片窗口、最大片段、
+        # 语音覆盖率），且原生校验只作用于「有控件的键」——直接 POST / 脚本 / 旧页面提交的
+        # 键根本不在模板里，原生校验无从谈起。所以服务端必须独立拦一遍。
+        # 越界或非法一律回退 DEFAULT_CONFIG 的默认值，并由 remember_revert 记录，
+        # 保存结束后汇总成一条可见的 warning 消息。
+        for _guard_key, _guard_min, _guard_max in SETTINGS_RANGE_GUARDS:
+            if _guard_key not in form_data:
+                continue
+            _submitted_guard = form_data[_guard_key]
+            try:
+                _guard_value = float(str(_submitted_guard).strip())
+            except (ValueError, TypeError):
+                _guard_value = None
+            if _guard_value is None or _guard_value != _guard_value or not (_guard_min <= _guard_value <= _guard_max):
+                _guard_default = _settings_fallback_default(_guard_key)
+                logger.debug(
+                    f"{_guard_key} 越界或非法，回退默认 {_guard_default}: {form_data.get(_guard_key)}"
+                )
+                form_data[_guard_key] = str(_guard_default)
+                remember_revert(
+                    _guard_key, _submitted_guard, form_data[_guard_key],
+                    allowed=_format_guard_range(_guard_min, _guard_max),
+                )
+
+        # 交叉约束：分片重叠必须严格小于分片窗口。modules/speech_recognition.py 的
+        # _create_audio_chunks 每片前进 (window - overlap) 秒，overlap >= window 时
+        # 步进 <= 0，分片循环永不终止、ASR 线程挂死（模块侧另有兜底，这里从配置层拦住）。
+        # 钳到 window - 1.0 而不是 window - ε：留 1 秒余量既保证严格正步进，
+        # 也避免步进趋近于 0 时同一段音频被反复切片、ASR 调用量爆炸。
+        _window_key = 'AUDIO_CHUNK_WINDOW_S'
+        _overlap_key = 'AUDIO_CHUNK_OVERLAP_S'
+
+        _cross_cache: dict = {}
+
+        def _cross_constraint_value(key):
+            """取该键本次生效的数值；本次未提交时回读已存配置，取不到返回 None。"""
+            raw = form_data.get(key)
+            if raw is None:
+                if 'config' not in _cross_cache:
+                    try:
+                        _cross_cache['config'] = load_config() or {}
+                    except Exception as exc:  # 读配置失败不应阻断保存
+                        logger.debug(f"读取已存配置用于分片交叉校验失败: {exc}")
+                        _cross_cache['config'] = {}
+                raw = _cross_cache['config'].get(key)
+            try:
+                return float(str(raw).strip())
+            except (ValueError, TypeError):
+                return None
+
+        # 终态校验：位置必须在全部范围 guard 之后、update_config 之前，且两侧都取
+        # 「本次生效值」而非「本次提交值」。只校验「本次提交了 overlap」这一侧是不够的：
+        # 先保存 window=15 / overlap=5（两者都在各自区间内，完全合法），再只提交
+        # window=5 —— 旧逻辑因为 overlap 不在 form_data 里而完全不触发交叉校验，
+        # 落盘 5/5、步进 0，且不产生任何 warning。模块侧兜底会把 overlap 钳到
+        # window-0.01，步进只剩 0.01 秒：60 秒素材被切成 5502 片、2 小时素材 719501 片，
+        # 每片都要重抽一次音频再跑一轮 ASR，等同于把任务拖垮。所以这里不论哪一侧
+        # 缺失，都回读已存配置补齐后再判一次，保证落盘配置永远满足 overlap < window。
+        _window_value = _cross_constraint_value(_window_key)
+        _overlap_value = _cross_constraint_value(_overlap_key)
+        if (
+            _window_value is not None
+            and _overlap_value is not None
+            and _overlap_value >= _window_value
+        ):
+            _overlap_limit = max(0.0, _window_value - 1.0)
+            # 未提交 overlap 时 submitted 取当前生效值：提示里的「提交值」必须对得上
+            # 用户此刻看到的旧值，否则提示会引用一个用户没提交过的数字。
+            _submitted_overlap = form_data.get(_overlap_key, _overlap_value)
+            form_data[_overlap_key] = str(_overlap_limit)
+            remember_revert(
+                _overlap_key, _submitted_overlap, form_data[_overlap_key],
+                allowed=f'0–{_format_guard_bound(_overlap_limit)}',
+                note=f'须小于分片窗口 {_format_guard_bound(_window_value)}',
+            )
+
+        # 旧模板把字幕换行上限钉死为 999/1 且强制两个开关为 on（当时控件是 disabled，
+        # 用户选不出这个组合），配置侧由 migrate_pinned_subtitle_wrap_config 迁回
+        # 42/2/False/False。设置页路径上只有 999 会越界回退，SUBTITLE_MAX_LINES=1 落在
+        # 合法区间会被保留，落盘成 42/1/True/True —— 同一个组合两条路径结果不同。
+        # 这里对同一组合整组回退 DEFAULT_CONFIG，与迁移落点保持一致：该组合只可能来自
+        # 旧模板或异常提交，不是用户真实意图，而 guard 的既有语义就是「非法值回退默认值」。
+        if (
+            'SUBTITLE_MAX_LINE_LENGTH' in revert_index
+            and str(form_data.get('SUBTITLE_MAX_LINES', '')).strip() == '1'
+            and str(form_data.get('SUBTITLE_MAX_LINE_LENGTH_ENABLED', '')).strip().lower() in ('on', 'true', '1')
+            and str(form_data.get('SUBTITLE_MAX_LINES_ENABLED', '')).strip().lower() in ('on', 'true', '1')
+        ):
+            # 两个开关回到「未启用」（DEFAULT_CONFIG 中均为 False），行数上限回到默认 2。
+            for _wrap_key, _wrap_is_toggle in (
+                ('SUBTITLE_MAX_LINES', False),
+                ('SUBTITLE_MAX_LINE_LENGTH_ENABLED', True),
+                ('SUBTITLE_MAX_LINES_ENABLED', True),
+            ):
+                _submitted_wrap = form_data.get(_wrap_key)
+                form_data[_wrap_key] = (
+                    False if _wrap_is_toggle else str(_settings_fallback_default(_wrap_key))
+                )
+                remember_revert(
+                    _wrap_key, _submitted_wrap, form_data[_wrap_key],
+                    note='旧模板钉死的字幕换行组合，整组回退为默认值',
+                )
 
         if 'SUBTITLE_FONT_NAME' in form_data:
             form_data['SUBTITLE_FONT_NAME'] = str(form_data['SUBTITLE_FONT_NAME']).strip()
+
+        # 枚举型外观/编码配置：非法值回退默认，避免脏值进入配置文件
+        _enum_guards = (
+            ('VIDEO_QUALITY_MODE', ('auto', 'manual')),
+            ('VIDEO_HW_QUALITY_LEVEL', ('fast', 'balanced', 'quality')),
+            ('VIDEO_COLOR_METADATA_MODE', ('auto', 'bt709', 'off')),
+        )
+        for _enum_key, _enum_allowed in _enum_guards:
+            if _enum_key not in form_data:
+                continue
+            _enum_value = str(form_data[_enum_key] or '').strip().lower()
+            if _enum_value not in _enum_allowed:
+                _enum_value = str(_settings_fallback_default(_enum_key)).strip().lower()
+                logger.debug(f"{_enum_key} 非法值，回退默认 {_enum_value}")
+            form_data[_enum_key] = _enum_value
+
+        # 颜色字段统一成 #RRGGBB，非法值回退默认
+        for _color_key in (
+            'SUBTITLE_FONT_COLOR',
+            'SUBTITLE_OUTLINE_COLOR',
+            'SUBTITLE_BACKGROUND_COLOR',
+        ):
+            if _color_key not in form_data:
+                continue
+            form_data[_color_key] = normalize_hex_color(
+                form_data[_color_key], str(_settings_fallback_default(_color_key))
+            )
+
+        # 预设标签（Issue #139）：统一成「每行一个」后落盘，使重复保存幂等；
+        # 超量（>12）只保留前 12 个、超长（>20 字）保留原文，两者的后果都由
+        # normalize_preset_tags_config 返回用户可见的 warning，不做静默丢弃。
+        if 'PRESET_TAGS' in form_data:
+            _preset_text, _preset_warnings = normalize_preset_tags_config(form_data.get('PRESET_TAGS'))
+            form_data['PRESET_TAGS'] = _preset_text
+            for _preset_warning in _preset_warnings:
+                _append_settings_message(messages, 'warning', _preset_warning)
+            # 勾选启用但解析后为空时，行为等同未启用，必须让用户知道
+            if not _preset_text and is_preset_tags_enabled(form_data):
+                _append_settings_message(
+                    messages, 'warning',
+                    '已勾选「使用预设标签」但没有填写任何标签，当前等同于未启用。'
+                )
 
         _persist_settings_uploads(form_data, uploads)
         updated_config = update_config(form_data)
@@ -952,6 +1387,30 @@ def _perform_settings_save(form_data: dict, uploads: dict, operation_id: str | N
         else:
             youtube_monitor.stop_all_schedules()
             logger.info("YouTube API密钥未配置，已跳过监控系统初始化")
+
+        # Issue 101: 非阻断提示——CookieCloud 已启用时，逐项检查服务地址/UUID/密码是否缺失
+        if str(updated_config.get('COOKIECLOUD_ENABLED', False)).lower() in ('true', '1', 'on'):
+            _cookiecloud_missing = []
+            if not str(updated_config.get('COOKIECLOUD_SERVER_URL', '') or '').strip():
+                _cookiecloud_missing.append('服务地址')
+            if not str(updated_config.get('COOKIECLOUD_UUID', '') or '').strip():
+                _cookiecloud_missing.append('UUID')
+            if not str(updated_config.get('COOKIECLOUD_PASSWORD', '') or '').strip():
+                _cookiecloud_missing.append('密码')
+            if _cookiecloud_missing:
+                _append_settings_message(
+                    messages, 'warning',
+                    f'CookieCloud 已启用，但以下必填项为空：{"、".join(_cookiecloud_missing)}。'
+                    'CookieCloud 需要服务地址、UUID、密码三者均非空才能正常同步，'
+                    '请补全后保存，或暂时关闭 CookieCloud。'
+                )
+
+        # 值被回退过就必须让用户看见：放在 success 之前，保存本身的成功语义不变
+        # （success=True、仍有「配置已成功保存」），但不再出现「全部成功」的假象。
+        _revert_message = _format_settings_revert_message(reverts)
+        if _revert_message:
+            logger.warning('设置保存时回退了越界值: %s', _revert_message)
+            _append_settings_message(messages, 'warning', _revert_message)
 
         _append_settings_message(messages, 'success', '配置已成功保存')
         final_level = 'warning' if any(msg['category'] in ('warning', 'danger') for msg in messages) else 'success'
@@ -1389,6 +1848,29 @@ def get_partition_name(partition_id, upload_target='acfun'):
 
     return None
 
+def validate_youtube_submission_url(value):
+    """校验任务提交 URL，返回 (是否有效, 用户可见原因)。"""
+    raw = str(value or '').strip()
+    if not raw or len(raw) > 2048:
+        return False, 'YouTube URL 无效或过长'
+    try:
+        parsed = urlparse(raw)
+        if parsed.scheme.lower() not in ('http', 'https'):
+            return False, '仅支持 http/https 的 YouTube URL'
+        if parsed.username or parsed.password or (parsed.port not in (None, 80, 443)):
+            return False, 'YouTube URL 包含不允许的凭据或端口'
+    except (TypeError, ValueError):
+        return False, 'YouTube URL 格式无效'
+
+    if normalize_youtube_url(raw) is None:
+        return False, '仅支持有效的 YouTube 视频或播放列表 URL'
+    return True, ''
+
+
+# 兼容调用方使用更短的公共名称。
+is_valid_youtube_url = validate_youtube_submission_url
+
+
 def parse_json(json_str):
     """将JSON字符串解析为Python对象"""
     if not json_str:
@@ -1469,7 +1951,8 @@ app.jinja_env.globals.update(
     task_status_color=task_status_color,
     get_partition_name=get_partition_name,
     parse_json=parse_json,
-    get_aliyun_label_chinese=get_aliyun_label_chinese # 添加新的辅助函数
+    get_aliyun_label_chinese=get_aliyun_label_chinese, # 添加新的辅助函数
+    submit_api_badge=bilibili_submit_api_badge, # 任务列表里的投稿接口徽标
 )
 
 @app.route('/login', methods=['GET', 'POST'])
@@ -1543,7 +2026,8 @@ def login():
     
     return render_template('login.html')
 
-@app.route('/logout')
+@app.route('/logout', methods=['POST'])
+@login_required
 def logout():
     session.clear()
     flash('您已成功退出。', 'info')
@@ -1814,10 +2298,29 @@ def manual_review():
     """人工审核列表页面"""
     logger.info("访问人工审核列表页面")
     review_tasks = get_tasks_by_status(TASK_STATES['AWAITING_REVIEW'])
+    for task in review_tasks:
+        task['can_retry_translation'] = is_metadata_translation_retryable(task)
     
     # 封面图片现在直接从downloads目录提供
     
     return render_template('manual_review.html', tasks=review_tasks)
+
+def _resolve_edit_task_action(form):
+    """从多值同名 action 表单中解析实际要执行的动作。
+
+    优先级：force_upload > 其它显式提交的 action > default_action（save_metadata）。
+    升级前已打开/被缓存的旧页面会同时提交 action=save_metadata 与 action=force_upload，
+    二者按 DOM 顺序提交后 Werkzeug 仍保留两个值；这里显式优先识别 force_upload，
+    避免点击「上传到 Bilibili」却只走保存。
+    """
+    _submitted = [a.strip().lower() for a in form.getlist('action') if a and a.strip()]
+    if 'force_upload' in _submitted:
+        return 'force_upload'
+    if _submitted:
+        return _submitted[0]
+    _default = form.get('default_action') or 'save_metadata'
+    return (_default or 'save_metadata').strip().lower()
+
 
 @app.route('/tasks/<task_id>/edit', methods=['GET', 'POST'])
 @login_required
@@ -1830,7 +2333,9 @@ def edit_task(task_id):
         return redirect(url_for('tasks'))
     
     if request.method == 'POST':
-        action = request.form.get('action', 'save_metadata').strip().lower()
+        # 主表单的隐藏字段已改名 default_action（避免与上传按钮的同名 action 冲突）。
+        # 多值同名 action 时显式优先匹配 force_upload（而非取 DOM 顺序第一个）。
+        action = _resolve_edit_task_action(request.form)
         redirect_target = url_for('edit_task', task_id=task_id)
 
         if action == 'replace_cover':
@@ -1876,6 +2381,7 @@ def edit_task(task_id):
             'selected_partition_id_bilibili': partition_id_bilibili,
             'tags_generated': tags_json,
             'error_message': None,
+            'error_category': None,
         }
 
         # 只有在安全状态下才允许设置为可上传状态，避免与正在处理的任务产生竞态条件
@@ -2037,6 +2543,9 @@ def add_task_via_extension():
 
         if not youtube_url:
             return jsonify({'success': False, 'message': 'YouTube URL不能为空'}), 400
+        valid_url, url_error = validate_youtube_submission_url(youtube_url)
+        if not valid_url:
+            return jsonify({'success': False, 'message': url_error}), 400
 
         config = load_config()
         if not upload_target:
@@ -2106,6 +2615,10 @@ def add_task_route():
     
     if not youtube_url:
         flash('YouTube URL不能为空', 'danger')
+        return redirect(url_for('tasks'))
+    valid_url, url_error = validate_youtube_submission_url(youtube_url)
+    if not valid_url:
+        flash(url_error, 'danger')
         return redirect(url_for('tasks'))
 
     config = load_config()
@@ -2225,6 +2738,37 @@ def retry_failed_tasks_route():
         flash(f'重试失败任务失败: {e}', 'danger')
     return redirect(url_for('tasks'))
 
+
+@app.route('/tasks/<task_id>/retry_translation', methods=['POST'])
+@login_required
+def retry_metadata_translation_route(task_id):
+    """重新执行因自动翻译失败而暂停的任务。"""
+    task = get_task(task_id)
+    if not task:
+        flash('任务不存在', 'danger')
+        return redirect(url_for('manual_review'))
+
+    if not is_metadata_translation_retryable(task):
+        flash('当前任务不是可重试的自动翻译失败任务', 'warning')
+        return redirect(url_for('manual_review'))
+
+    config = load_config()
+    retry_block_reason = get_metadata_translation_retry_block_reason(task, config)
+    if retry_block_reason:
+        flash(retry_block_reason, 'warning')
+        return redirect(url_for('manual_review'))
+
+    try:
+        if retry_metadata_translation_task(task_id, config):
+            flash('已重新启动自动翻译，任务将在后台继续处理', 'success')
+        else:
+            flash('重新启动自动翻译失败，请稍后重试', 'danger')
+    except Exception as exc:
+        logger.error(f"重试任务 {task_id} 的自动翻译失败: {exc}")
+        flash('重新启动自动翻译失败，请查看日志', 'danger')
+
+    return redirect(url_for('manual_review'))
+
 @app.route('/tasks/<task_id>/force_upload', methods=['POST'])
 @login_required
 def force_upload_task_route(task_id):
@@ -2269,21 +2813,57 @@ def reset_stuck_tasks_route():
     
     return redirect(url_for('tasks'))
 
+def _schedule_cancelled_task_file_cleanup(task_id, timeout_seconds=300):
+    """等待取消的 worker 退出后清理任务文件，超时则保守保留。"""
+    def _cleanup_when_inactive():
+        deadline = time.monotonic() + timeout_seconds
+        while _is_task_active(task_id) and time.monotonic() < deadline:
+            time.sleep(0.25)
+        if _is_task_active(task_id):
+            logger.warning("任务取消后 worker 未在超时内退出，跳过文件清理: %s", task_id)
+            return
+        try:
+            from modules.task_manager import delete_task_files
+            if not delete_task_files(task_id):
+                logger.warning("取消任务文件清理失败: %s", task_id)
+        except Exception as exc:
+            logger.warning("取消任务文件清理异常: %s", exc)
+
+    threading.Thread(
+        target=_cleanup_when_inactive,
+        name=f"cleanup-cancelled-{task_id[:8]}",
+        daemon=True,
+    ).start()
+
+
 @app.route('/tasks/<task_id>/abandon', methods=['POST'])
 @login_required
 def abandon_task_route(task_id):
-    """放弃任务"""
+    """放弃任务：先取消，再标记失败；活动任务不立即删除文件。"""
     delete_files = request.form.get('delete_files', 'true').lower() in ('true', 'yes', '1', 'on')
-    
-    # 更新任务状态为失败
-    update_task(task_id, status=TASK_STATES['FAILED'], error_message="用户主动放弃任务")
-    
-    if delete_files:
-        # 删除任务文件
+    task = get_task(task_id)
+    if not task:
+        flash('任务不存在', 'danger')
+        return redirect(url_for('tasks'))
+
+    request_task_cancel(task_id)
+    active = _is_task_active(task_id)
+    if not update_task(task_id, status=TASK_STATES['FAILED'], error_message="用户主动放弃任务"):
+        flash('放弃任务失败，请稍后重试', 'danger')
+        return redirect(url_for('tasks'))
+
+    files_skipped = False
+    if delete_files and not active:
         from modules.task_manager import delete_task_files
         delete_task_files(task_id)
-    
-    flash('任务已废弃', 'success')
+    elif delete_files:
+        _schedule_cancelled_task_file_cleanup(task_id)
+        files_skipped = True
+
+    if files_skipped:
+        flash('任务已废弃；检测到任务仍在运行，下载文件将在任务停止后清理。', 'warning')
+    else:
+        flash('任务已废弃', 'success')
     return redirect(url_for('tasks'))
 
 # 系统健康检查辅助函数
@@ -2736,6 +3316,8 @@ def settings():
         result = _perform_settings_save(form_data, uploads)
         for item in result.get('messages', []):
             flash(item.get('text', ''), item.get('category', 'info'))
+        if not result.get('success', False):
+            flash('配置保存失败，原配置未被替换。', 'danger')
         return redirect(url_for('settings'))
     
     # GET请求，显示设置页面
@@ -2758,6 +3340,53 @@ def settings():
         bilibili_partition_mapping=bilibili_partition_mapping,
         builtin_prompts=builtin_prompts,
     )
+
+
+@app.route('/settings/update_cover_mode', methods=['POST'])
+@login_required
+def update_cover_mode():
+    """Persist the cover processing mode used by subsequent uploads."""
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return jsonify({
+            'success': False,
+            'message': '请求体必须是 JSON 对象。',
+        }), 400
+
+    mode = payload.get('mode')
+    if not isinstance(mode, str) or mode not in ('crop', 'pad'):
+        return jsonify({
+            'success': False,
+            'message': '封面处理模式必须是 crop 或 pad。',
+        }), 400
+
+    try:
+        updated_config = update_config({'COVER_PROCESSING_MODE': mode})
+    except Exception as exc:
+        logger.error('保存封面处理模式失败: %s', exc)
+        return jsonify({
+            'success': False,
+            'message': '保存封面处理模式失败，请稍后重试。',
+        }), 500
+
+    # Keep the running application and task processor in sync with the
+    # persisted value; a restart should not be required for the next upload.
+    try:
+        configure_app(app, updated_config)
+        from modules.task_manager import get_global_task_processor
+        get_global_task_processor(updated_config)
+    except Exception as exc:
+        # Persistence already succeeded.  Log a runtime-refresh failure but
+        # still report success so the caller does not incorrectly retry a
+        # setting that is already stored on disk.
+        logger.warning('封面处理模式已保存，但刷新运行时配置失败: %s', exc)
+
+    return jsonify({
+        'success': True,
+        'mode': mode,
+        'cover_processing_mode': mode,
+        'message': '封面处理模式已更新。',
+    })
 
 
 @app.route('/settings/tgbot-token', methods=['POST'])
@@ -3114,7 +3743,7 @@ def reset_settings():
 def cleanup_logs_route():
     """手动触发日志清理"""
     config = load_config()
-    hours = int(request.form.get('hours', config.get('LOG_CLEANUP_HOURS', 168)))
+    hours = int(request.form.get('hours', config.get('LOG_CLEANUP_HOURS', DEFAULT_CONFIG['LOG_CLEANUP_HOURS'])))
     
     result = cleanup_logs(hours)
     
@@ -3259,19 +3888,50 @@ def cleanup_downloads(hours: int):
         for entry in os.listdir(downloads_dir):
             path = os.path.join(downloads_dir, entry)
             try:
-                if os.path.isdir(path):
-                    # check last modification
-                    mtime = os.path.getmtime(path)
-                    if mtime < cutoff:
-                        # accumulate size
-                        for root, dirs, files in os.walk(path):
-                            for f in files:
-                                fp = os.path.join(root, f)
-                                if os.path.exists(fp):
-                                    bytes_freed += os.path.getsize(fp)
-                                    files_removed += 1
-                        shutil.rmtree(path)
-                        dirs_removed += 1
+                if not os.path.isdir(path):
+                    continue
+                # 只清理规范任务 UUID 目录；未知目录不做猜测性删除。
+                try:
+                    task_id = str(uuid.UUID(entry))
+                except (ValueError, AttributeError, TypeError):
+                    continue
+                with _TASK_SCHEDULING_LOCK:
+                    task = get_task(task_id)
+                    if not task or _is_task_active(task_id):
+                        continue
+                    # 未完成任务及可恢复/上传中的任务均保留；仅清理终态目录。
+                    if task.get('status') not in (TASK_STATES['COMPLETED'], TASK_STATES['FAILED']):
+                        continue
+                    # 取消标记存在时仍可能有线程尚未退出，保守跳过本轮。
+                    from modules.task_manager import is_task_cancelled
+                    if is_task_cancelled(task_id) and _is_task_active(task_id):
+                        continue
+                    file_entries = []
+                    latest_mtime = os.path.getmtime(path)
+                    for root, dirs, files in os.walk(path):
+                        for filename in files:
+                            fp = os.path.join(root, filename)
+                            if os.path.exists(fp):
+                                file_mtime = os.path.getmtime(fp)
+                                latest_mtime = max(latest_mtime, file_mtime)
+                                file_entries.append((fp, os.path.getsize(fp)))
+                    # 任务状态更新时间也是活动信号，避免刚失败/完成的任务立即被清理。
+                    updated_at = task.get('updated_at')
+                    if updated_at:
+                        try:
+                            latest_mtime = max(
+                                latest_mtime,
+                                datetime.strptime(str(updated_at), '%Y-%m-%d %H:%M:%S').timestamp(),
+                            )
+                        except (TypeError, ValueError, OSError):
+                            pass
+                    # 目录 mtime 可能很旧，但重试/编码刚写入的文件应保护整个任务目录。
+                    if latest_mtime >= cutoff:
+                        continue
+                    bytes_freed += sum(size for _, size in file_entries)
+                    files_removed += len(file_entries)
+                    shutil.rmtree(path)
+                    dirs_removed += 1
             except Exception:
                 continue
 
@@ -3319,6 +3979,12 @@ def configure_app(app, config):
                 timeout_minutes = 30
         app.config['PERMANENT_SESSION_LIFETIME'] = timedelta(minutes=max(1, timeout_minutes))
         app.config['SESSION_REFRESH_EACH_REQUEST'] = True
+        app.config['SESSION_COOKIE_HTTPONLY'] = True
+        app.config['SESSION_COOKIE_SAMESITE'] = 'Lax'
+        secure_cookie = config.get('SESSION_COOKIE_SECURE') if isinstance(config, dict) else None
+        if secure_cookie is None:
+            secure_cookie = os.environ.get('Y2A_COOKIE_SECURE', '').strip().lower() in ('1', 'true', 'yes', 'on')
+        app.config['SESSION_COOKIE_SECURE'] = bool(secure_cookie)
 
         # 允许覆盖的内容
         app.config['Y2A_SETTINGS'] = config
@@ -3356,13 +4022,13 @@ def schedule_log_cleanup():
     """为日志清理创建并启动一个BackgroundScheduler, 返回调度器对象"""
     try:
         config = load_config()
-        interval_hours = int(config.get('LOG_CLEANUP_INTERVAL', 24))
+        interval_hours = int(config.get('LOG_CLEANUP_INTERVAL', 12))
         if not config.get('LOG_CLEANUP_ENABLED', False):
             return None
 
         scheduler = BackgroundScheduler()
         def _job():
-            cleanup_logs(int(config.get('LOG_CLEANUP_HOURS', 168)))
+            cleanup_logs(int(config.get('LOG_CLEANUP_HOURS', DEFAULT_CONFIG['LOG_CLEANUP_HOURS'])))
         scheduler.add_job(_job, 'interval', hours=interval_hours, id='log_cleanup', replace_existing=True)
         scheduler.start()
         return scheduler
@@ -3389,7 +4055,93 @@ def schedule_download_cleanup():
         return None
 
 
-# YouTube监控系统路由
+# 启动流程运行时状态。源码入口和 PyInstaller 入口共享同一状态，避免重复启动。
+_application_runtime = None
+
+
+def initialize_application():
+    """初始化应用服务一次，返回可供 shutdown_application 使用的运行时状态。"""
+    global _application_runtime
+    if _application_runtime is not None:
+        return _application_runtime
+
+    logger.info("Y2A-Auto 启动中...")
+    runtime = {
+        'log_cleanup_scheduler': None,
+        'download_cleanup_scheduler': None,
+        'task_processor_started': False,
+    }
+    try:
+        init_id_mapping()
+        config = load_config()
+        app.config['Y2A_SETTINGS'] = config
+        logger.info(
+            "配置已加载（摘要）: %s",
+            json.dumps(_build_startup_config_log_summary(config), ensure_ascii=False),
+        )
+        _sync_notification_service(config)
+
+        from modules.task_manager import get_global_task_processor
+        get_global_task_processor(config)
+        runtime['task_processor_started'] = True
+
+        if config.get('AUTO_MODE_ENABLED', False):
+            logger.info("自动模式已启用，正在启动所有pending任务...")
+            auto_start_pending_tasks(config)
+
+        if config.get('YOUTUBE_API_KEY'):
+            api_ready, api_status = youtube_monitor.reload_api_client(config)
+            if api_ready:
+                youtube_monitor.start_all_schedules()
+                if api_status == 'proxy_ready':
+                    logger.info("YouTube监控系统已初始化，独立代理已启用")
+                else:
+                    logger.info("YouTube监控系统已初始化，当前为直连模式")
+            elif api_status == 'missing_api_key':
+                logger.warning('YouTube API 密钥未配置，请先在设置页完成接入。')
+            else:
+                logger.warning('YouTube监控 API 初始化失败，请检查 API 密钥、代理配置与网络连通性。')
+
+        configure_app(app, config)
+        app.config['DEBUG'] = False
+        app.config['TEMPLATES_AUTO_RELOAD'] = False
+        runtime['log_cleanup_scheduler'] = schedule_log_cleanup()
+        runtime['download_cleanup_scheduler'] = schedule_download_cleanup()
+        runtime['config'] = config
+        _application_runtime = runtime
+        return runtime
+    except Exception:
+        shutdown_application(runtime)
+        raise
+
+
+def shutdown_application(runtime=None):
+    """关闭启动流程创建的资源一次；重复调用不会重复关闭。"""
+    global _application_runtime
+    runtime = runtime or _application_runtime
+    if runtime is None or runtime.get('cleaned'):
+        return
+
+    runtime['cleaned'] = True
+    for key in ('log_cleanup_scheduler', 'download_cleanup_scheduler'):
+        scheduler = runtime.get(key)
+        if scheduler is not None:
+            try:
+                scheduler.shutdown()
+            except Exception:
+                pass
+
+    if runtime.get('task_processor_started'):
+        try:
+            from modules.task_manager import shutdown_global_task_processor
+            shutdown_global_task_processor()
+        except Exception:
+            pass
+
+    if _application_runtime is runtime:
+        _application_runtime = None
+
+
 @app.route('/youtube_monitor')
 @login_required
 def youtube_monitor_index():
@@ -3431,6 +4183,8 @@ def youtube_monitor_config():
                 'min_comment_count': safe_int(request.form.get('min_comment_count'), 0),
                 'keywords': request.form.get('keywords', ''),
                 'exclude_keywords': request.form.get('exclude_keywords', ''),
+                'title_keywords': (request.form.get('title_keywords') or '').strip(),
+                'title_match_mode': _normalize_title_match_mode(request.form.get('title_match_mode')),
                 'channel_ids': request.form.get('channel_ids', ''),
                 'channel_keywords': request.form.get('channel_keywords', ''),
                 'exclude_channel_ids': request.form.get('exclude_channel_ids', ''),
@@ -3501,6 +4255,8 @@ def youtube_monitor_config_edit(config_id):
                 'min_comment_count': safe_int(request.form.get('min_comment_count'), 0),
                 'keywords': request.form.get('keywords', ''),
                 'exclude_keywords': request.form.get('exclude_keywords', ''),
+                'title_keywords': (request.form.get('title_keywords') or '').strip(),
+                'title_match_mode': _normalize_title_match_mode(request.form.get('title_match_mode')),
                 'channel_ids': request.form.get('channel_ids', ''),
                 'channel_keywords': request.form.get('channel_keywords', ''),
                 'exclude_channel_ids': request.form.get('exclude_channel_ids', ''),
@@ -3823,69 +4579,15 @@ def cookie_refresh_needed():
         return jsonify({'error': '处理失败，请稍后重试'}), 500
 
 if __name__ == '__main__':
-    logger.info("Y2A-Auto 启动中...")
-
-    # 初始化AcFun分区ID映射
-    init_id_mapping()
-
-    # 加载配置
-    config = load_config()
-    app.config['Y2A_SETTINGS'] = config
-    logger.info(
-        "配置已加载（摘要）: %s",
-        json.dumps(_build_startup_config_log_summary(config), ensure_ascii=False)
-    )
-    _sync_notification_service(config)
-
-    # 初始化全局任务处理器，确保并发控制生效
-    from modules.task_manager import get_global_task_processor, shutdown_global_task_processor
-    get_global_task_processor(config)
-    logger.info("全局任务处理器已初始化")
-
-    # 自动启动所有pending任务（如果启用了自动模式）
-    if config.get('AUTO_MODE_ENABLED', False):
-        logger.info("自动模式已启用，正在启动所有pending任务...")
-        auto_start_pending_tasks(config)
-
-    # 初始化YouTube监控API
-    if config.get('YOUTUBE_API_KEY'):
-        api_ready, api_status = youtube_monitor.reload_api_client(config)
-        if api_ready:
-            youtube_monitor.start_all_schedules()
-            if api_status == 'proxy_ready':
-                logger.info("YouTube监控系统已初始化，独立代理已启用")
-            else:
-                logger.info("YouTube监控系统已初始化，当前为直连模式")
-        else:
-            if api_status == 'missing_api_key':
-                logger.warning('YouTube API 密钥未配置，请先在设置页完成接入。')
-            else:
-                logger.warning('YouTube监控 API 初始化失败，请检查 API 密钥、代理配置与网络连通性。')
-
-    # 配置应用
-    configure_app(app, config)
-
-    # 设置日志清理定时任务
-    log_cleanup_scheduler = schedule_log_cleanup()
-
-    # 设置下载内容清理定时任务
-    download_cleanup_scheduler = schedule_download_cleanup()
-
+    runtime = None
     try:
+        runtime = initialize_application()
         port = int(os.environ.get('PORT', 5000))
         logger.info(f"服务启动，监听地址: http://127.0.0.1:{port}")
-        # 使用标准Flask运行
         app.run(host='0.0.0.0', port=port, debug=False)
     except KeyboardInterrupt:
         logger.info("接收到退出信号，服务正在关闭...")
     except Exception as e:
         logger.error(f"服务启动失败: {str(e)}")
     finally:
-        # 关闭全局任务处理器
-        shutdown_global_task_processor()
-
-        if log_cleanup_scheduler:
-            log_cleanup_scheduler.shutdown()
-        if download_cleanup_scheduler:
-            download_cleanup_scheduler.shutdown()
-        logger.info("服务已关闭")
+        shutdown_application(runtime)

@@ -23,6 +23,8 @@ logs/
 *.log
 temp/
 *.tmp
+# tools/bilibili_probe.py 扫码登录时落盘的二维码（含登录凭据，勿提交）
+qrcode.png
 
 # Downloads and generated content
 downloads/
@@ -63,6 +65,9 @@ site/
 
 tests/*
 !tests/*.py
+# 设置页搜索的 Node + DOM 桩测试夹具(由 tests/test_settings_search_keyboard.py 调用)
+!tests/js/
+!tests/js/*.js
 .uv-cache/
 .uv-python/
 build-tools/Y2A-Auto.spec

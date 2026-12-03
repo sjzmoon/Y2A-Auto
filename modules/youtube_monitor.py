@@ -5,8 +5,7 @@ import os
 import json
 import logging
 import sqlite3
-import datetime
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import socket
 import ssl
 from typing import Optional, Dict, List, Any, Union, Tuple
@@ -16,12 +15,18 @@ from googleapiclient.http import DEFAULT_HTTP_TIMEOUT_SEC
 import httplib2
 import threading
 import time
+import re
+import uuid
 from urllib.parse import quote, urlsplit
 from apscheduler.schedulers.background import BackgroundScheduler
 from logging.handlers import RotatingFileHandler
 from modules.task_manager import add_task
 from .config_manager import load_config
 from .utils import get_app_subdir
+
+class QuotaBudgetExhausted(Exception):
+    """当日跨配置 search 配额预算（或该配置公平份额）已耗尽，本轮搜索跳过。"""
+
 
 def setup_youtube_monitor_logger():
     """设置YouTube监控专用日志"""
@@ -94,6 +99,8 @@ MONITOR_CONFIG_FIELD_DEFAULTS: Dict[str, Any] = {
     'min_comment_count': 0,
     'keywords': '',
     'exclude_keywords': '',
+    'title_keywords': '',
+    'title_match_mode': 'any',
     'channel_ids': '',
     'channel_keywords': '',
     'exclude_channel_ids': '',
@@ -116,6 +123,9 @@ MONITOR_CONFIG_FIELD_DEFAULTS: Dict[str, Any] = {
 
 MONITOR_CONFIG_DB_FIELDS: Tuple[str, ...] = tuple(MONITOR_CONFIG_FIELD_DEFAULTS.keys())
 
+# 标题关键词里用引号包住含空格的短语，如 "deep sleep"，整体作为单个关键词
+_TITLE_KEYWORD_QUOTED_RE = re.compile(r'"([^"]*)"|“([^”]*)”')
+
 
 class YouTubeMonitor:
     def __init__(self, api_key: Optional[str] = None):
@@ -127,6 +137,10 @@ class YouTubeMonitor:
         self._last_fetch_had_errors = False
         self._api_proxy_enabled = False
         self._last_api_init_error: Optional[str] = None
+        # 配额相关运行态（惰性创建，这里显式初始化避免访问时 AttributeError）
+        self._last_fetch_quota_skipped = False
+        self._quota_depleted_day = None
+        self._quota_tables_ready = False
         self._init_database()
         self._init_youtube_api()
         
@@ -155,6 +169,8 @@ class YouTubeMonitor:
                     min_comment_count INTEGER DEFAULT 0,
                     keywords TEXT DEFAULT '',
                     exclude_keywords TEXT DEFAULT '',
+                    title_keywords TEXT DEFAULT '',
+                    title_match_mode TEXT DEFAULT 'any',
                     channel_ids TEXT DEFAULT '',
                     exclude_channel_ids TEXT DEFAULT '',
                     min_duration INTEGER DEFAULT 0,
@@ -233,6 +249,17 @@ class YouTubeMonitor:
                 cursor.execute("ALTER TABLE monitor_configs ADD COLUMN video_types TEXT DEFAULT 'video,short,live'")
             except sqlite3.OperationalError:
                 pass
+
+            # 添加标题包含关键词过滤（Issue #158）：只搬运标题命中关键词的视频
+            try:
+                cursor.execute("ALTER TABLE monitor_configs ADD COLUMN title_keywords TEXT DEFAULT ''")
+            except sqlite3.OperationalError:
+                pass
+
+            try:
+                cursor.execute("ALTER TABLE monitor_configs ADD COLUMN title_match_mode TEXT DEFAULT 'any'")
+            except sqlite3.OperationalError:
+                pass
             
             # 添加历史搬运进度记录字段
             try:
@@ -261,6 +288,7 @@ class YouTubeMonitor:
                     duration TEXT,
                     published_at TEXT,
                     added_to_tasks BOOLEAN DEFAULT 0,
+                     task_claimed_at REAL DEFAULT NULL,
                     run_time TEXT DEFAULT CURRENT_TIMESTAMP,
                     FOREIGN KEY (config_id) REFERENCES monitor_configs (id)
                 )
@@ -271,7 +299,35 @@ class YouTubeMonitor:
                 cursor.execute("ALTER TABLE monitor_history ADD COLUMN video_type TEXT")
             except sqlite3.OperationalError:
                 pass
-            
+
+            try:
+                cursor.execute("ALTER TABLE monitor_history ADD COLUMN task_claimed_at REAL DEFAULT NULL")
+            except sqlite3.OperationalError:
+                pass
+
+            # 历史记录按配置和视频唯一：先清理旧版本可能产生的重复行，再建立唯一索引。
+            # 这一步对已有数据库幂等，重复历史仅保留最早的一条记录。
+            cursor.execute('''
+                DELETE FROM monitor_history
+                WHERE id NOT IN (
+                    SELECT MIN(id) FROM monitor_history
+                    GROUP BY config_id, video_id
+                )
+            ''')
+            cursor.execute(
+                'CREATE UNIQUE INDEX IF NOT EXISTS uq_monitor_history_config_video '
+                'ON monitor_history(config_id, video_id)'
+            )
+
+            # 同一配置的手动运行与调度运行共用 SQLite claim，跨线程/跨进程互斥。
+            cursor.execute('''
+                CREATE TABLE IF NOT EXISTS monitor_run_claim (
+                    config_id INTEGER PRIMARY KEY,
+                    owner_token TEXT NOT NULL,
+                    claimed_at REAL NOT NULL
+                )
+            ''')
+
             conn.commit()
         
         # 如果是新数据库或表为空，尝试从配置文件恢复
@@ -378,7 +434,7 @@ class YouTubeMonitor:
             
             for config in configs:
                 if config['enabled'] and config['schedule_type'] == 'auto':
-                    self._schedule_monitor(config['id'], config['schedule_interval'])
+                    self._schedule_monitor(config['id'], self._resolve_schedule_interval_minutes(config))
                     restored_schedules += 1
             
             if restored_schedules > 0:
@@ -626,10 +682,11 @@ class YouTubeMonitor:
             # 保存配置到文件
             self._save_config_to_file(config_id, config_data)
             
-            # 如果是自动调度，添加到调度器
+            # 如果是自动调度，添加到调度器（尊重用户配置的间隔，配额由共享每日预算兜底）
             if config_data.get('schedule_type') == 'auto':
-                logger.info(f"配置 {config_id} 启用自动调度，间隔: {config_data.get('schedule_interval', 120)}分钟")
-                self._schedule_monitor(config_id, config_data.get('schedule_interval', 120))
+                interval = self._resolve_schedule_interval_minutes(config_data)
+                logger.info(f"配置 {config_id} 启用自动调度，间隔: {interval}分钟")
+                self._schedule_monitor(config_id, interval)
             
             return config_id
         except Exception as e:
@@ -752,6 +809,17 @@ class YouTubeMonitor:
                     if old_start != new_start or old_end != new_end:
                         should_reset_offset = True
                         logger.info(f"检测到历史搬运模式时间范围变化，将重置偏移量：{old_start}-{old_end} → {new_start}-{new_end}")
+
+                    # 过滤条件变化会改变过滤后的结果集，偏移量同样需要重置（Issue #158 review）
+                    changed_filter_keys = []
+                    for filter_key in ('title_keywords', 'title_match_mode', 'exclude_keywords'):
+                        old_value = old_config.get(filter_key)
+                        new_value = config_data.get(filter_key, old_value)
+                        if str(old_value or '') != str(new_value or ''):
+                            changed_filter_keys.append(filter_key)
+                    if changed_filter_keys:
+                        should_reset_offset = True
+                        logger.info(f"检测到历史搬运过滤条件变化，将重置偏移量: {', '.join(changed_filter_keys)}")
                 
                 # 如果需要重置偏移量，将其设为0
                 if should_reset_offset:
@@ -760,6 +828,9 @@ class YouTubeMonitor:
                 update_field_defaults = {
                     'historical_offset': old_config.get('historical_offset', 0) if old_config and not should_reset_offset else 0,
                     'video_types': old_config.get('video_types', 'video,short,live') if old_config else 'video,short,live',
+                    # 调用方漏传标题过滤字段时沿用旧值，避免静默清空过滤条件（Issue #158 review）
+                    'title_keywords': (old_config or {}).get('title_keywords') or '',
+                    'title_match_mode': (old_config or {}).get('title_match_mode') or 'any',
                 }
                 self._update_monitor_config_record(cursor, config_id, config_data, update_field_defaults)
                 
@@ -822,6 +893,7 @@ class YouTubeMonitor:
                 
                 cursor.execute('DELETE FROM monitor_configs WHERE id = ?', (config_id,))
                 cursor.execute('DELETE FROM monitor_history WHERE config_id = ?', (config_id,))
+                cursor.execute('DELETE FROM monitor_run_claim WHERE config_id = ?', (config_id,))
                 conn.commit()
                 
                 logger.info(f"监控配置已删除: {config_name} (ID: {config_id}), 同时删除了 {history_count} 条历史记录")
@@ -830,6 +902,47 @@ class YouTubeMonitor:
             logger.error(f"删除监控配置失败，ID: {config_id}, 错误: {str(e)}")
             raise
     
+    _MONITOR_RUN_CLAIM_TTL_SECONDS = 6 * 60 * 60
+
+    def _claim_monitor_run(self, config_id):
+        """原子获取配置运行锁，防止手动与调度任务并发执行。"""
+        token = uuid.uuid4().hex
+        now = time.time()
+        try:
+            with sqlite3.connect(self.db_path, timeout=30) as conn:
+                conn.execute('BEGIN IMMEDIATE')
+                row = conn.execute(
+                    'SELECT owner_token, claimed_at FROM monitor_run_claim WHERE config_id = ?',
+                    (config_id,),
+                ).fetchone()
+                if row and now - float(row[1]) < self._MONITOR_RUN_CLAIM_TTL_SECONDS:
+                    conn.rollback()
+                    return None
+                conn.execute(
+                    'INSERT INTO monitor_run_claim(config_id, owner_token, claimed_at) VALUES (?, ?, ?) '
+                    'ON CONFLICT(config_id) DO UPDATE SET owner_token=excluded.owner_token, claimed_at=excluded.claimed_at',
+                    (config_id, token, now),
+                )
+                conn.commit()
+            return token
+        except Exception as exc:
+            logger.warning(f"获取监控运行锁失败，跳过本轮: {exc}")
+            return None
+
+    def _release_monitor_run(self, config_id, token):
+        """仅释放当前 owner 持有的配置运行锁。"""
+        if not token:
+            return
+        try:
+            with sqlite3.connect(self.db_path, timeout=30) as conn:
+                conn.execute(
+                    'DELETE FROM monitor_run_claim WHERE config_id = ? AND owner_token = ?',
+                    (config_id, token),
+                )
+                conn.commit()
+        except Exception as exc:
+            logger.warning(f"释放监控运行锁失败，配置ID: {config_id}: {exc}")
+
     def run_monitor(self, config_id: int) -> Tuple[bool, str]:
         """执行监控任务"""
         logger.info(f"开始执行监控任务，配置ID: {config_id}")
@@ -851,7 +964,18 @@ class YouTubeMonitor:
         if not config:
             logger.error(f"监控配置不存在: {config_id}")
             return False, "监控配置不存在"
-        
+
+        # 执行入口复核配置状态：配置在 15s 立即任务触发前被禁用/删除时，
+        # 不得再发 API 请求或写历史（配合 _remove_schedule 取消立即任务双保险）。
+        if not config.get('enabled', True):
+            logger.info(f"监控配置已禁用，跳过执行: {config.get('name', config_id)} (ID: {config_id})")
+            return False, "监控配置已禁用，跳过执行"
+
+        run_claim_token = self._claim_monitor_run(config_id)
+        if not run_claim_token:
+            logger.info(f"监控配置正在执行，跳过并发运行: {config_id}")
+            return False, "监控配置正在执行，跳过并发运行"
+
         logger.info(f"执行监控配置: {config['name']} (ID: {config_id})")
         logger.info(f"监控类型: {config.get('monitor_type', 'youtube_search')}, "
                    f"频道模式: {config.get('channel_mode', 'latest')}")
@@ -859,8 +983,9 @@ class YouTubeMonitor:
         try:
             # 获取视频
             logger.info("开始获取视频数据...")
-            # 每次运行前重置错误标记
+            # 每次运行前重置错误标记与预算跳过标记
             self._last_fetch_had_errors = False
+            self._last_fetch_quota_skipped = False
             videos = self._fetch_trending_videos(config)
             logger.info(f"获取到 {len(videos)} 个视频")
             
@@ -891,39 +1016,54 @@ class YouTubeMonitor:
                 logger.info(f"本次最大添加到任务队列数量: {max_add_to_tasks}")
             
             for video in filtered_videos:
-                # 检查是否已经处理过
-                if not self._is_video_processed(video['id'], config_id):
-                    # 检查是否还能添加到任务队列
-                    should_add_to_tasks = auto_add_enabled and added_count < max_add_to_tasks
-                    
-                    # 始终保存到历史记录，但是否添加到任务队列由auto_add_enabled控制
-                    self._save_video_history(video, config_id, auto_add_to_tasks=should_add_to_tasks)
-                    processed_count += 1
-                    
-                    if should_add_to_tasks:
-                        added_count += 1
-                        logger.info(f"视频已添加到任务队列 ({added_count}/{max_add_to_tasks}): {video['title']}")
-                    else:
-                        if auto_add_enabled:
-                            logger.info(f"视频已保存到历史记录: {video['title']}")
-                        else:
-                            logger.info(f"视频已保存到历史记录（未添加到任务队列）: {video['title']}")
-                    
-                    # 如果启用了自动添加且达到上限，跳出循环
-                    if auto_add_enabled and added_count >= max_add_to_tasks:
-                        logger.info(f"已达到本次添加上限 {max_add_to_tasks}，剩余视频将在下次运行时处理")
-                        break
-                else:
+                # 先去重：已处理过的直接跳过，不参与本轮统计
+                if self._is_video_processed(video['id'], config_id):
                     logger.debug(f"视频已处理过，跳过: {video['title']}")
+                    continue
+
+                # 未处理（新视频）：记录到历史（去重），并按配置决定是否加入任务队列。
+                should_add_to_tasks = auto_add_enabled and added_count < max_add_to_tasks
+
+                # 原子插入历史并按配置决定是否加入任务队列；并发运行抢到同一视频时返回 False。
+                inserted = self._save_video_history(video, config_id, auto_add_to_tasks=should_add_to_tasks)
+                if not inserted:
+                    logger.debug(f"视频已被并发运行处理，跳过: {video['title']}")
+                    continue
+                processed_count += 1
+
+                task_added = bool(self._video_history_task_status(video['id'], config_id))
+                if should_add_to_tasks and task_added:
+                    added_count += 1
+                    logger.info(f"视频已添加到任务队列 ({added_count}/{max_add_to_tasks}): {video['title']}")
+                elif should_add_to_tasks:
+                    logger.warning(f"视频已保存但添加任务失败，可在后续运行重试: {video['title']}")
+                else:
+                    logger.info(f"视频已保存到历史记录（未添加到任务队列）: {video['title']}")
+
+                # max_results 的截断必须在「去重之后」：每轮最多处理 max_results 条
+                # 新视频，剩余候选留到后续轮次继续去重（避免 max_results 过小导致长期 0 新视频）。
+                if processed_count >= config['max_results']:
+                    logger.info(f"已达到本轮 max_results={config['max_results']} 新视频上限，剩余候选将在后续轮次处理")
+                    break
+                # 若启用了自动添加且达到任务队列上限，也跳出循环
+                if auto_add_enabled and added_count >= max_add_to_tasks:
+                    logger.info(f"已达到本次添加上限 {max_add_to_tasks}，剩余视频将在下次运行时处理")
+                    break
             
-            # 更新最后运行时间（若本次抓取存在错误则跳过，避免漏掉新视频）
-            if not self._last_fetch_had_errors:
+            # 更新最后运行时间。抓取错误或配额跳过都必须保留原时间游标，
+            # 否则配额恢复后会永久漏掉跳过窗口内发布的视频。
+            if not self._last_fetch_had_errors and not self._last_fetch_quota_skipped:
                 self._update_last_run_time(config_id)
             else:
-                logger.warning("本次抓取存在错误，跳过更新last_run_time以避免漏掉新视频")
+                logger.warning("本次抓取不完整（错误或配额跳过），不更新last_run_time以避免漏掉新视频")
             
+            # 预算跳过是明确的独立状态（区别于正常“0 结果”），并入完成消息
+            quota_note = (
+                "（部分搜索因配额预算耗尽被跳过，配额将在次日太平洋时间重置）"
+                if getattr(self, '_last_fetch_quota_skipped', False) else ""
+            )
             logger.info(f"监控任务完成 - 配置: {config['name']}, "
-                       f"处理新视频: {processed_count}, 添加到任务队列: {added_count}")
+                       f"处理新视频: {processed_count}, 添加到任务队列: {added_count}{quota_note}")
             
             # 更新历史搬运进度（如果是历史模式）
             if config.get('channel_mode') == 'historical':
@@ -931,11 +1071,13 @@ class YouTubeMonitor:
                 original_filtered = self._filter_videos(videos, config)
                 self._update_historical_progress(config_id, original_filtered, added_count)
             
-            return True, f"监控完成，处理了 {processed_count} 个新视频，添加了 {added_count} 个到任务队列"
+            return True, f"监控完成，处理了 {processed_count} 个新视频，添加了 {added_count} 个到任务队列{quota_note}"
             
         except Exception as e:
             logger.error(f"监控任务执行失败 - 配置: {config['name']} (ID: {config_id}), 错误: {str(e)}")
             return False, self._format_run_error_message(e)
+        finally:
+            self._release_monitor_run(config_id, run_claim_token)
     
     def _fetch_trending_videos(self, config: Dict[str, Any]) -> List[Dict[str, Any]]:
         """获取视频"""
@@ -974,23 +1116,19 @@ class YouTubeMonitor:
                             logger.info(f"最新跟进模式：使用上次运行时间为基准: {published_after}")
                         except Exception:
                             # 解析失败则退回到当前时间
-                            published_after = datetime.utcnow().strftime('%Y-%m-%dT%H:%M:%SZ')
+                            published_after = datetime.now(timezone.utc).replace(tzinfo=None).strftime('%Y-%m-%dT%H:%M:%SZ')
                             logger.info("最新跟进模式：无法解析上次运行时间，使用当前时间为基准")
                     else:
                         # 首次运行：从当前时间开始，不处理历史视频
-                        published_after = datetime.utcnow().strftime('%Y-%m-%dT%H:%M:%SZ')
+                        published_after = datetime.now(timezone.utc).replace(tzinfo=None).strftime('%Y-%m-%dT%H:%M:%SZ')
                         logger.info("最新跟进模式：首次运行，仅从当前时间开始跟进新发布的视频")
                 else:
                     # 其他模式或全局检索：使用配置的时间段
-                    if config.get('channel_mode') == 'latest':
-                        # 保持原有行为：对于非频道监控的'latest'，按调度间隔*2估算窗口
-                        interval_hours = config.get('schedule_interval', 120) / 60 * 2
-                        days = max(1, interval_hours / 24)  # 至少1天
-                        logger.info(f"使用动态时间段: 最近 {days:.1f} 天（基于调度间隔 {config.get('schedule_interval', 120)} 分钟）")
-                    else:
-                        days = config.get('time_period', 7)
-                        logger.info(f"使用时间段: 最近 {days} 天")
-                    published_after = (datetime.utcnow() - timedelta(days=days)).strftime('%Y-%m-%dT%H:%M:%SZ')
+                    # 统一使用配置的时间段（time_period，默认7天）作为搜索窗口，
+                    # 避免动态1天窗口漏掉稍早发布的视频；配合任务去重不会重复建任务。
+                    days = max(config.get('time_period', 7), 1)
+                    logger.info(f"使用时间段: 最近 {days} 天（time_period 配置）")
+                    published_after = (datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(days=days)).strftime('%Y-%m-%dT%H:%M:%SZ')
             
             # 如果指定了频道，优先使用频道搜索
             if config.get('channel_ids') and config['channel_ids'].strip():
@@ -1028,7 +1166,10 @@ class YouTubeMonitor:
             'type': 'video',
             'order': config.get('order_by', 'viewCount'),
             'publishedAfter': published_after,
-            'maxResults': min(config['max_results'] * 2, 50),  # 获取更多结果用于筛选
+            # 候选数量下限保护：max_results 过小时（如 1）会导致每轮候选极少，
+            # 在 monitor_history 已饱和时去重后恒为 0 新视频（即使 YouTube 上有新视频）。
+            # 这里对「每轮获取量」设下限 10，确保总能采样到足够候选以命中真正的新视频。
+            'maxResults': max(min(config['max_results'] * 2, 50), 10),  # 获取更多结果用于筛选（含下限保护）
             'regionCode': config['region_code']
         }
 
@@ -1048,37 +1189,60 @@ class YouTubeMonitor:
         if published_before:
             search_params['publishedBefore'] = published_before
         
-        # 添加关键词搜索
-        if config['keywords']:
-            search_params['q'] = config['keywords']
-        
         # 添加分类过滤
         if config['category_id'] and config['category_id'] != '0':
             search_params['videoCategoryId'] = config['category_id']
-        
-        # 不再按 videoDuration 分批搜索，统一一次搜索后在详情阶段精确分类
-        search_batches = [dict(search_params)]
 
-        all_video_ids = []
-        for idx, sp in enumerate(search_batches, 1):
-            logger.debug(f"准备执行搜索请求({idx}/{len(search_batches)})，参数: {sp}")
-            search_request = self.youtube.search().list(**sp)
-            search_response = self._execute_with_retry(search_request, 'search.list')
-            if not search_response or 'items' not in search_response:
-                logger.error(f"搜索响应异常: {search_response}")
-                continue
-            ids = [item['id']['videoId'] for item in search_response['items'] if 'id' in item and 'videoId' in item['id']]
-            all_video_ids.extend(ids)
+        # 添加关键词搜索：YouTube q 参数原生支持使用“|”进行 OR 搜索。
+        # 把多个关键词合并到一次 search.list，避免关键词数量线性消耗搜索配额。
+        raw_kw = (config.get('keywords') or '').strip()
+        keywords_list = [k for k in re.split(r'[\s,;，；\n]+', raw_kw) if k] if raw_kw else []
+        if keywords_list:
+            search_params['q'] = '|'.join(keywords_list)
+            logger.info(f"多关键词 OR 搜索，共 {len(keywords_list)} 个: {keywords_list}")
 
-        # 去重并限制数量
-        video_ids = []
-        seen = set()
-        for vid in all_video_ids:
-            if vid not in seen:
-                seen.add(vid)
-                video_ids.append(vid)
-            if len(video_ids) >= min(config['max_results'] * 2, 50):
-                break
+        # 集中式当日熔断（单一控制点）：今日配额耗尽则直接跳过整轮搜索，
+        # 不再发出任何 search.list（普通搜索与频道搜索共用同一持久化状态）。
+        if self._quota_budget_remaining() <= 0:
+            self._last_fetch_quota_skipped = True
+            logger.warning("今日 search 配额已耗尽（当日熔断），跳过本轮搜索（将于次日太平洋时间重置）")
+            return []
+
+        try:
+            logger.debug(f"准备执行搜索请求，参数: {search_params}")
+            search_request = self.youtube.search().list(**search_params)
+            search_response = self._execute_with_retry(
+                search_request,
+                'search.list',
+                quota_consumer=lambda: self._try_consume_quota(1, config.get('id')),
+                operation_type='search',
+            )
+        except QuotaBudgetExhausted:
+            self._last_fetch_quota_skipped = True
+            logger.warning(
+                f"配置 {config.get('name', config.get('id', 'unknown'))} 当日 search 配额预算已耗尽，"
+                "跳过本轮（将于次日太平洋时间重置）"
+            )
+            return []
+        except Exception as e:
+            logger.error(f"关键词搜索失败: q={search_params.get('q') or '无'}, 错误: {e}")
+            self._last_fetch_had_errors = True
+            return []
+
+        if not search_response or 'items' not in search_response:
+            logger.error(f"搜索响应异常: {search_response}")
+            self._last_fetch_had_errors = True
+            return []
+
+        # 候选数量下限保护：max_results 过小时（如 1）会让候选过少，
+        # 在 monitor_history 已饱和时去重后恒为 0 新视频。
+        total_budget = max(min(config['max_results'] * 2, 50), 10)
+        video_ids = list(dict.fromkeys(
+            item['id']['videoId']
+            for item in search_response['items']
+            if 'id' in item and 'videoId' in item['id']
+        ))[:total_budget]
+        logger.info(f"搜索得到候选 {len(video_ids)} 个（预算 {total_budget}）")
         
         if not video_ids:
             return []
@@ -1096,10 +1260,12 @@ class YouTubeMonitor:
         logger.debug(f"视频响应类型: {type(videos_response)}, 值: {videos_response}")
         if videos_response is None:
             logger.error("视频响应为 None")
+            self._last_fetch_had_errors = True
             return []
         
         if 'items' not in videos_response:
             logger.error(f"视频响应中缺少 'items' 字段，响应内容: {videos_response}")
+            self._last_fetch_had_errors = True
             return []
         
         return videos_response['items']
@@ -1151,7 +1317,7 @@ class YouTubeMonitor:
         
         logger.info(f"频道视频获取完成，总计 {len(all_videos)} 个视频，使用了 {request_count} 个API请求")
         # 记录本次获取是否出现错误，供上层决定是否更新last_run_time
-        self._last_fetch_had_errors = had_error
+        self._last_fetch_had_errors = self._last_fetch_had_errors or had_error
         return all_videos
     
     def _fetch_channel_search_videos(self, channel_id: str, config: Dict[str, Any], published_after: str, published_before: Optional[str] = None) -> List[Dict[str, Any]]:
@@ -1171,7 +1337,7 @@ class YouTubeMonitor:
                 'channelId': channel_id,
                 'q': keywords or None,
                 'publishedAfter': published_after,
-                'maxResults': config.get('max_results', 10),
+                'maxResults': max(config.get('max_results', 10), 10),  # 候选下限保护，避免 max_results 过小导致恒为 0 新视频
                 'order': config.get('order_by', 'relevance')
             }
             # 根据选择增加 eventType/videoDuration
@@ -1190,23 +1356,46 @@ class YouTubeMonitor:
                 search_params['publishedBefore'] = published_before
             
             logger.info(f"在频道 {channel_id} 内搜索关键词: {keywords}")
-            
-            # 执行搜索（带重试）
+
+            # 集中式当日熔断：今日配额耗尽则直接跳过该频道搜索，不再发请求。
+            if self._quota_budget_remaining() <= 0:
+                self._last_fetch_quota_skipped = True
+                logger.warning(
+                    f"今日 search 配额已耗尽（当日熔断），跳过频道 {channel_id} 的搜索"
+                    "（将于次日太平洋时间重置）"
+                )
+                return []
+            # 计入跨配置共享的每日 search 预算（单一全局令牌桶）：每个实际 attempt 原子扣减，
+            # 配额耗尽时由 _execute_with_retry 触发当日熔断并抛出 QuotaBudgetExhausted。
             logger.debug(f"准备执行频道搜索请求，YouTube API 对象: {type(self.youtube)}")
             # 清理 None 值，避免 API 报错
             search_params = {k: v for k, v in search_params.items() if v is not None}
             search_request = self.youtube.search().list(**search_params)
-            logger.debug(f"频道搜索请求已创建: {type(search_request)}")
-            search_response = self._execute_with_retry(search_request, f'search.list (channel {channel_id})')
+            try:
+                search_response = self._execute_with_retry(
+                    search_request, f'search.list (channel {channel_id})',
+                    quota_consumer=lambda: self._try_consume_quota(1, config.get('id')),
+                    operation_type='search',
+                )
+            except QuotaBudgetExhausted:
+                # 今日全局配额已耗尽：停止该频道搜索（当日熔断，后续频道/轮次一并停）。
+                self._last_fetch_quota_skipped = True
+                logger.warning(
+                    f"今日 search 配额已耗尽，跳过频道 {channel_id} 的搜索"
+                    "（配额将在次日太平洋时间重置）"
+                )
+                return []
             
             # 添加调试日志 - 检查频道搜索响应
             logger.debug(f"频道搜索响应类型: {type(search_response)}, 值: {search_response}")
             if search_response is None:
                 logger.error(f"频道 {channel_id} 搜索响应为 None")
+                self._last_fetch_had_errors = True
                 return []
             
             if 'items' not in search_response:
                 logger.error(f"频道 {channel_id} 搜索响应中缺少 'items' 字段，响应内容: {search_response}")
+                self._last_fetch_had_errors = True
                 return []
             
             video_ids = [item['id']['videoId'] for item in search_response['items']]
@@ -1228,10 +1417,12 @@ class YouTubeMonitor:
             logger.debug(f"频道视频响应类型: {type(videos_response)}, 值: {videos_response}")
             if videos_response is None:
                 logger.error(f"频道 {channel_id} 视频响应为 None")
+                self._last_fetch_had_errors = True
                 return []
             
             if 'items' not in videos_response:
                 logger.error(f"频道 {channel_id} 视频响应中缺少 'items' 字段，响应内容: {videos_response}")
+                self._last_fetch_had_errors = True
                 return []
             
             return videos_response['items']
@@ -1361,28 +1552,119 @@ class YouTubeMonitor:
             # 向上抛出让上层决定是否继续以及是否更新last_run_time
             raise
 
-    def _execute_with_retry(self, request: Any, description: str, max_attempts: int = 3, backoff_seconds: float = 1.0) -> Any:
-        """对YouTube API请求执行带重试的调用，用于处理临时性网络/SSL问题"""
+    def _http_error_quota_reason(self, e: HttpError) -> Optional[str]:
+        """从 Google API HttpError 中提取结构化错误 reason（类型安全）。
+
+        429 既可能是「当日配额耗尽」（quotaExceeded / dailyLimitExceeded），也可能是
+        「短时窗口速率限制」（rateLimitExceeded）。二者处理完全不同：前者要触发当日
+        熔断、后者只需重试。只有结构化 reason 能可靠区分，故优先解析错误中的 reason。
+
+        googleapiclient 在不同响应形态下，`error_details` 可能是：
+          - list[dict]（含 error.errors[]，最常见，字段缺 reason 时退文本）；
+          - str（仅 error.message 时，googleapiclient 把 error_details 设为字符串，
+            此时 `for d in details` 会遍历字符、用 `.get` 会 AttributeError —— 必须类型判定）；
+          - dict（整段 error 对象）。
+        为避免对字符串形态崩溃，先归一化成一个「错误对象列表」再逐个取 reason；
+        仍取不到时退化到 `e.content` 原始 JSON 与错误文本匹配。
+        """
+        raw = getattr(e, 'error_details', None)
+        err_objs: list = []
+        if isinstance(raw, list):
+            err_objs = raw
+        elif isinstance(raw, dict):
+            err_objs = raw.get('errors') or [raw]
+        elif isinstance(raw, str):
+            # 某些版本/场景会把 error_details 反序列化为字符串形式的 JSON
+            try:
+                parsed = json.loads(raw)
+                if isinstance(parsed, list):
+                    err_objs = parsed
+                elif isinstance(parsed, dict):
+                    err_objs = parsed.get('errors') or [parsed]
+            except (ValueError, TypeError):
+                err_objs = []
+        for d in err_objs:
+            if isinstance(d, dict):
+                r = d.get('reason')
+                if r:
+                    return r
+        # error_details 无 reason 或形态异常时，尝试从原始响应体 e.content 解析
+        content = getattr(e, 'content', None)
+        if isinstance(content, (bytes, bytearray)):
+            try:
+                parsed = json.loads(content.decode('utf-8', 'replace'))
+                if isinstance(parsed, dict):
+                    error_obj = parsed.get('error')
+                    errors = error_obj.get('errors') if isinstance(error_obj, dict) else []
+                    for d in (errors or []):
+                        if isinstance(d, dict) and d.get('reason'):
+                            return d['reason']
+            except (ValueError, TypeError):
+                pass
+        # 最后退化到错误文本抓 reason（容忍 JSON 引号包裹与非引号纯文本）
+        m = re.search(r'\breason["\']?\s*:\s*["\']?([A-Za-z_]+)', str(e))
+        if m:
+            return m.group(1)
+        return None
+
+    def _execute_with_retry(self, request: Any, description: str, max_attempts: int = 3,
+                            backoff_seconds: float = 1.0, quota_consumer: Optional[Any] = None,
+                            operation_type: str = 'other') -> Any:
+        """对YouTube API请求执行带重试的调用，用于处理临时性网络/SSL问题。
+
+        quota_consumer: 可选可调用对象，在**每次实际 attempt 前**调用一次；
+            返回 False 表示当日配额预算 / 该配置公平份额已耗尽，立即以
+            QuotaBudgetExhausted 中止（不再发起请求、不再重试）。
+            重试的每次 attempt 都是一次真实 API 请求，因此每次 attempt 都扣减配额。
+
+        operation_type: 'search' 表示 search.list 类操作（消耗每日 search 配额，且
+            需要在「当日配额耗尽」reason 时触发集中式熔断）；'other' 表示 videos.list /
+            channels.list / playlistItems.list 等（使用不同配额维度，即便触发配额错误
+            也**不**熔断 search 预算，仅向上抛出交由调用方处理）。
+
+        配额熔断的精确触发条件（仅对 search 操作）：
+            - HTTP 429 且 reason ∈ {quotaExceeded, dailyLimitExceeded} → 当日配额真的耗尽
+              → 持久化熔断 + 抛 QuotaBudgetExhausted（停止当前及后续所有 search）。
+            - reason == rateLimitExceeded（短时速率限制）→ 可重试，**不**熔断
+              （否则一次短时限流就会误杀当天所有 search）。
+            - 其它 429 / 5xx → 按原逻辑退避重试。
+        """
         attempt = 0
         last_exception: Optional[Exception] = None
         while attempt < max_attempts:
+            if quota_consumer is not None and not quota_consumer():
+                # 本地预算预测不足：当日不应再发请求
+                raise QuotaBudgetExhausted(description)
             try:
                 return request.execute()
             except HttpError as e:
-                # 对于5xx或已知可重试错误进行重试
                 resp = getattr(e, 'resp', None)
-                if resp is not None:
-                    status = getattr(resp, 'status', None)
-                else:
-                    status = None
-                if status and 500 <= status < 600:
+                status = getattr(resp, 'status', None) if resp is not None else None
+                reason = self._http_error_quota_reason(e)
+                daily_quota_error = reason in ('quotaExceeded', 'dailyLimitExceeded')
+                if daily_quota_error:
+                    if operation_type == 'search':
+                        # 明确的当日配额耗尽：触发集中式当日熔断（持久化 + 内存标志），
+                        # 上层据此停止当前及后续所有 search 请求，不再重试、不再烧配额。
+                        logger.warning(
+                            f"调用 {description} 触发当日配额耗尽({reason})，"
+                            f"标记今日 search 配额耗尽并当日熔断: {e}"
+                        )
+                        self._mark_quota_depleted_today()
+                        raise QuotaBudgetExhausted(description)
+                    # 非 search 操作（videos.list 等）的配额错误：不熔断 search 预算，
+                    # 直接抛出交由上层处理（其配额维度与 search 无关）。
+                    logger.warning(
+                        f"调用 {description} 触发配额错误({reason})，非 search 操作不熔断 search 预算: {e}"
+                    )
+                    raise
+                elif status == 429 or reason == 'rateLimitExceeded':
+                    # 短时速率限制：可重试，不触发当日熔断（避免误杀全天 search）
+                    last_exception = e
+                elif status and 500 <= status < 600:
                     last_exception = e
                 else:
-                    # 429或配额等错误也可适当重试
-                    if status in (429,):
-                        last_exception = e
-                    else:
-                        raise
+                    raise
             except ssl.SSLError as e:
                 # 记录并重试，同时尝试重建客户端
                 last_exception = e
@@ -1429,11 +1711,11 @@ class YouTubeMonitor:
                 continue
                 
             filtered.append(video_info)
-            
-            # 限制结果数量
-            if len(filtered) >= config['max_results']:
-                break
         
+        # 注意：此处**不再**按 max_results 截断。截断必须在「历史去重之后」进行
+        # （见 run_monitor）：否则 max_results 过小时（如 1）会直接把候选截断在
+        # 去重之前，仅保留第一条候选，而该候选若已在历史中则整轮 0 新视频，
+        # 且其余候选永远没有机会参与去重（见 Issue #125）。
         return filtered
 
     def _detect_video_type(self, video: Dict[str, Any]) -> str:
@@ -1496,6 +1778,47 @@ class YouTubeMonitor:
                 return (h / w) >= 1.2
         return False
     
+    @staticmethod
+    def _split_title_keywords(raw_keywords: Any) -> List[str]:
+        """把用户输入的标题关键词拆成小写列表。
+
+        逗号、空格、分号、顿号、换行都视为分隔符（中英文标点均支持），
+        这样「asmr, 助眠」「asmr 助眠」都能被正确拆成多个关键词。
+        需要匹配含空格的短语时用引号包住，如 "deep sleep"，
+        引号内的内容整体作为单个关键词（Issue #158 review）。
+        """
+        text = str(raw_keywords or '').strip()
+        if not text:
+            return []
+
+        keywords: List[str] = []
+
+        def _take_quoted(match) -> str:
+            phrase = (match.group(1) if match.group(1) is not None else match.group(2)).strip().lower()
+            if phrase:
+                keywords.append(phrase)
+            return ' '
+
+        remainder = _TITLE_KEYWORD_QUOTED_RE.sub(_take_quoted, text)
+        keywords.extend(kw.lower() for kw in re.split(r'[\s,;，；、\n]+', remainder) if kw)
+        return keywords
+
+    def _title_matches(self, title: str, config: Dict[str, Any]) -> bool:
+        """检查标题是否命中「标题包含关键词」过滤。
+
+        - title_keywords 为空：不过滤，直接通过；
+        - title_match_mode == 'all'：标题需同时包含全部关键词；
+        - 其余情况（默认 'any'）：标题包含任一关键词即通过。
+        """
+        keywords = self._split_title_keywords(config.get('title_keywords'))
+        if not keywords:
+            return True
+
+        title_lower = str(title or '').lower()
+        if str(config.get('title_match_mode') or 'any').lower() == 'all':
+            return all(keyword in title_lower for keyword in keywords)
+        return any(keyword in title_lower for keyword in keywords)
+
     def _meets_criteria(self, video_info, config):
         """检查视频是否符合筛选条件"""
         # 检查开始日期
@@ -1535,6 +1858,10 @@ class YouTubeMonitor:
             for word in exclude_words:
                 if word and word in title_lower:
                     return False
+
+        # 检查标题包含关键词（仅本地标题匹配，不额外消耗 API 配额）
+        if not self._title_matches(video_info['title'], config):
+            return False
         
         # 检查频道ID过滤
         if config['exclude_channel_ids']:
@@ -1575,26 +1902,32 @@ class YouTubeMonitor:
         return hours * 3600 + minutes * 60 + seconds
     
     def _is_video_processed(self, video_id, config_id):
-        """检查视频是否已经处理过"""
+        """检查视频是否已经处理过；超时的任务 claim 可进入补偿流程。"""
         with sqlite3.connect(self.db_path) as conn:
-            cursor = conn.cursor()
-            cursor.execute(
-                'SELECT id FROM monitor_history WHERE video_id = ? AND config_id = ?',
-                (video_id, config_id)
+            row = conn.execute(
+                'SELECT added_to_tasks, task_claimed_at FROM monitor_history '
+                'WHERE video_id = ? AND config_id = ?',
+                (video_id, config_id),
+            ).fetchone()
+            if not row:
+                return False
+            return not (
+                row[0] == 2
+                and (row[1] is None or row[1] < time.time() - 600)
             )
-            return cursor.fetchone() is not None
     
     def _save_video_history(self, video_info, config_id, auto_add_to_tasks=False):
-        """保存视频到历史记录"""
-        with sqlite3.connect(self.db_path) as conn:
+        """保存视频到历史记录，并在任务创建成功后才标记 added_to_tasks。"""
+        self._last_history_task_added = False
+        with sqlite3.connect(self.db_path, timeout=30) as conn:
             cursor = conn.cursor()
             
             cursor.execute('''
-                INSERT INTO monitor_history (
+                INSERT OR IGNORE INTO monitor_history (
                     config_id, video_id, video_type, video_title, channel_title,
                     view_count, like_count, comment_count, duration,
                     published_at, added_to_tasks
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
             ''', (
                 config_id,
                 video_info['id'],
@@ -1606,21 +1939,76 @@ class YouTubeMonitor:
                 video_info['comment_count'],
                 video_info['duration'],
                 video_info['published_at'],
-                1 if auto_add_to_tasks else 0
             ))
-            
+            inserted = cursor.rowcount == 1
             conn.commit()
-            logger.info(f"视频已保存到历史记录: {video_info['title']}")
-            
-            # 如果启用自动添加到任务队列，直接添加
-            if auto_add_to_tasks:
+
+        if not inserted:
+            if auto_add_to_tasks and self._claim_video_task(video_info['id'], config_id):
                 task_id = self._add_video_to_tasks(video_info, auto_start=True)
                 if task_id:
-                    # 更新数据库标记为已添加
-                    cursor.execute(
-                        'UPDATE monitor_history SET added_to_tasks = 1 WHERE video_id = ? AND config_id = ?',
-                        (video_info['id'], config_id)
-                    )
+                    try:
+                        marked = self._mark_video_added_to_tasks(
+                            video_info['id'], config_id
+                        )
+                        self._last_history_task_added = bool(marked)
+                        if not marked:
+                            self._reset_video_task_claim(video_info['id'], config_id)
+                    except Exception as exc:
+                        logger.error(f"补偿标记监控历史任务状态失败: {exc}")
+                        self._reset_video_task_claim(video_info['id'], config_id)
+                else:
+                    self._reset_video_task_claim(video_info['id'], config_id)
+            return False
+        logger.info(f"视频已保存到历史记录: {video_info['title']}")
+
+        if auto_add_to_tasks and self._claim_video_task(video_info['id'], config_id):
+            task_id = self._add_video_to_tasks(video_info, auto_start=True)
+            if task_id:
+                try:
+                    marked = self._mark_video_added_to_tasks(video_info['id'], config_id)
+                except Exception as exc:
+                    logger.error(f"标记监控历史任务状态失败: {exc}")
+                    marked = False
+                if marked:
+                    self._last_history_task_added = True
+                else:
+                    self._reset_video_task_claim(video_info['id'], config_id)
+            else:
+                self._reset_video_task_claim(video_info['id'], config_id)
+        return True
+
+    def _video_history_task_status(self, video_id, config_id):
+        with sqlite3.connect(self.db_path, timeout=30) as conn:
+            row = conn.execute(
+                'SELECT added_to_tasks FROM monitor_history WHERE video_id = ? AND config_id = ?',
+                (video_id, config_id),
+            ).fetchone()
+            return row[0] == 1 if row else False
+
+    def _claim_video_task(self, video_id, config_id):
+        """原子占用待创建任务的历史行，并回收超时的遗留 claim。"""
+        claim_cutoff = time.time() - 600
+        with sqlite3.connect(self.db_path, timeout=30) as conn:
+            cursor = conn.execute(
+                'UPDATE monitor_history SET added_to_tasks = 2, task_claimed_at = ? '
+                'WHERE video_id = ? AND config_id = ? AND '
+                '(added_to_tasks = 0 OR (added_to_tasks = 2 AND '
+                '(task_claimed_at IS NULL OR task_claimed_at < ?)))',
+                (time.time(), video_id, config_id, claim_cutoff),
+            )
+            conn.commit()
+            return cursor.rowcount == 1
+
+    def _reset_video_task_claim(self, video_id, config_id):
+        with sqlite3.connect(self.db_path, timeout=30) as conn:
+            conn.execute(
+                'UPDATE monitor_history SET added_to_tasks = 0, task_claimed_at = NULL '
+                'WHERE video_id = ? AND config_id = ? AND added_to_tasks = 2',
+                (video_id, config_id),
+            )
+            conn.commit()
+
     
     def _add_video_to_tasks(self, video_info, auto_start=True):
         """将视频添加到任务队列"""
@@ -1652,7 +2040,7 @@ class YouTubeMonitor:
             cursor = conn.cursor()
             cursor.execute('''
                 SELECT video_id, video_title, channel_title, view_count, like_count, 
-                       comment_count, duration, published_at, added_to_tasks
+                       comment_count, duration, published_at, added_to_tasks, task_claimed_at
                 FROM monitor_history 
                 WHERE video_id = ? AND config_id = ?
             ''', (video_id, config_id))
@@ -1662,9 +2050,25 @@ class YouTubeMonitor:
                 logger.warning(f"视频不存在: {video_id}, 配置ID: {config_id}")
                 return False, "视频不存在"
             
-            if row[8]:  # added_to_tasks
+            claim_cutoff = time.time() - 600
+            if row[8] == 1:
                 logger.warning(f"视频已经添加到任务队列: {row[1]}")
                 return False, "视频已经添加到任务队列"
+            if row[8] == 2 and row[9] and row[9] >= claim_cutoff:
+                logger.warning(f"视频正在被其他运行添加到任务队列: {row[1]}")
+                return False, "视频正在被其他运行添加到任务队列"
+
+            cursor.execute(
+                'UPDATE monitor_history SET added_to_tasks = 2, task_claimed_at = ? '
+                'WHERE video_id = ? AND config_id = ? AND '
+                '(added_to_tasks = 0 OR (added_to_tasks = 2 AND '
+                '(task_claimed_at IS NULL OR task_claimed_at < ?)))',
+                (time.time(), video_id, config_id, claim_cutoff),
+            )
+            if cursor.rowcount != 1:
+                logger.warning(f"视频正在被其他运行添加到任务队列: {row[1]}")
+                return False, "视频已经添加到任务队列"
+            conn.commit()
             
             # 构建视频信息
             video_info = {
@@ -1703,10 +2107,18 @@ class YouTubeMonitor:
             logger.info(f"手动添加视频到任务队列")
             task_id = self._add_video_to_tasks(video_info, auto_start=False)
             if task_id:
-                self._mark_video_added_to_tasks(video_id, config_id)
+                try:
+                    marked = self._mark_video_added_to_tasks(video_id, config_id)
+                except Exception as exc:
+                    logger.error(f"手动标记监控历史任务状态失败: {exc}")
+                    marked = False
+                if not marked:
+                    self._reset_video_task_claim(video_id, config_id)
+                    return False, "任务已创建但历史状态保存失败，请稍后重试"
                 logger.info(f"视频成功添加到任务队列: {video_info['title']}, 任务ID: {task_id}")
                 return True, f"视频已成功添加到任务队列，任务ID: {task_id}"
             else:
+                self._reset_video_task_claim(video_id, config_id)
                 logger.error(f"添加视频到任务队列失败: {video_info['title']}")
                 return False, "添加到任务队列失败"
     
@@ -1715,10 +2127,12 @@ class YouTubeMonitor:
         with sqlite3.connect(self.db_path) as conn:
             cursor = conn.cursor()
             cursor.execute(
-                'UPDATE monitor_history SET added_to_tasks = 1 WHERE video_id = ? AND config_id = ?',
+                'UPDATE monitor_history SET added_to_tasks = 1, task_claimed_at = NULL '
+                'WHERE video_id = ? AND config_id = ? AND added_to_tasks = 2',
                 (video_id, config_id)
             )
             conn.commit()
+            return cursor.rowcount == 1
     
     def _get_historical_time_range(self, config):
         """获取历史搬运模式的智能时间范围"""
@@ -1796,6 +2210,264 @@ class YouTubeMonitor:
             )
             conn.commit()
     
+    # YouTube Data API 自 2026-06 起为 search.list 使用独立配额桶：默认 100 次/天，
+    # 每次调用在该桶中计 1。多个监控配置共享同一项目的配额，因此用一个跨配置
+    # 「每日 search 次数」令牌桶统一兜底，避免高频调度 + 多配置触发 quotaExceeded。
+    # 官方配额按太平洋时间（America/Los_Angeles）0 点重置，见
+    # https://developers.google.com/youtube/v3/determine_quota_cost
+    _MONITOR_DAILY_SEARCH_LIMIT = 100
+    # 保留 5% 余量，兼容同一项目中不经过本进程的少量搜索调用。
+    _MONITOR_DAILY_SEARCH_BUDGET = int(_MONITOR_DAILY_SEARCH_LIMIT * 0.95)  # 95 次/天
+    # 所有实际运行的手动配置共用一个配额槽。SQLite 自增配置 ID 为正数，
+    # 因此使用 -1 不会与真实配置冲突。这既限制手动运行抢占自动任务额度，
+    # 又避免从未运行的手动配置永久占用份额。
+    _MANUAL_QUOTA_POOL_ID = -1
+    _QUOTA_TZ_NAME = 'America/Los_Angeles'
+
+    def _resolve_schedule_interval_minutes(self, config):
+        """返回该配置的调度间隔（分钟），尊重用户在设置页填写的 schedule_interval。
+
+        之前无条件强制 1440（每日一次）属于行为回归：UI 仍允许 1–43200 并显示旧间隔，
+        但系统忽略了它，导致用户设的间隔不生效。这里恢复「尊重用户配置」的语义。
+
+        配额安全不再靠强制每日调度来保证，而是统一交由跨配置共享的每日 search 令牌桶
+        （见 _try_consume_quota）兜底：无论调度多频繁，每天实际发出的 search 请求
+        总量被限制在 _MONITOR_DAILY_SEARCH_BUDGET 以内，且立即检查（start_all_schedules
+        的 15s 触发）也计入同一预算，不会绕过。
+
+        为安全与调度资源考虑，间隔下限 1 分钟、上限 43200 分钟（30 天），与设置页
+        声明（1–43200，最长 30 天）一致：用户配置每周/每月等长周期调度被真正尊重，
+        不再被静默截断成每日一次。
+        """
+        raw = config.get('schedule_interval')
+        try:
+            iv = int(raw)
+        except (TypeError, ValueError):
+            iv = 120
+        iv = max(1, min(iv, 43200))
+        return iv
+
+    def _quota_day_str(self):
+        """返回 YouTube 配额日（America/Los_Angeles 本地日期，与官方重置对齐）。
+
+        UTC 0 点比太平洋时间早约 7/8 小时，若按 UTC 日重置会提前放出第二天的额度，
+        导致边界多发一轮搜索；改用洛杉矶本地日期后与官方配额日一致。
+        """
+        try:
+            from zoneinfo import ZoneInfo
+            return datetime.now(ZoneInfo(self._QUOTA_TZ_NAME)).strftime('%Y-%m-%d')
+        except Exception:
+            # 无 IANA tzdata 的环境：保守回退到固定 UTC-8（太平洋标准时间，不含 DST）。
+            # PT 为 UTC-7（夏令时）或 UTC-8（冬令时）。固定 UTC-8 的边界与冬令时一致、
+            # 比夏令时晚 1 小时——因此配额日边界**绝不会早于**真实 PT 日，最坏只是比
+            # 真实 PT 日最多晚 1 小时重置（延迟而非提前，安全侧，不会提前放出第二批额度）。
+            # 生产环境仍应在 requirements 中安装 tzdata 使 ZoneInfo 始终可用。
+            return (datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(hours=8)).strftime('%Y-%m-%d')
+
+    def _quota_reset_tables(self):
+        """惰性创建配额相关表（幂等）。"""
+        if getattr(self, '_quota_tables_ready', False):
+            return
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute(
+                'CREATE TABLE IF NOT EXISTS monitor_quota_budget ('
+                '  quota_date TEXT PRIMARY KEY,'
+                '  used INTEGER NOT NULL'
+                ')'
+            )
+            conn.execute(
+                'CREATE TABLE IF NOT EXISTS monitor_quota_usage ('
+                '  config_id INTEGER NOT NULL,'
+                '  quota_date TEXT NOT NULL,'
+                '  used INTEGER NOT NULL,'
+                '  PRIMARY KEY (config_id, quota_date)'
+                ')'
+            )
+            conn.commit()
+        self._quota_tables_ready = True
+
+    def _quota_budget_remaining(self):
+        """返回今日跨配置共享的 search 预算剩余次数（SQLite 持久化，按 PT 配额日重置）。
+
+        若当日已触发熔断（持久化或内存 fail-closed 标志），直接返回 0，确保即便
+        持久化写入失败，本进程也不会继续发请求（绝不提前释放额度）。
+        """
+        # 内存熔断标志（持久化失败时的 fail-closed 兜底）：与当日配额日绑定，
+        # 跨日自动失效（新一天 _quota_day_str 变化后标志不匹配，重新读 DB）。
+        if getattr(self, '_quota_depleted_day', None) == self._quota_day_str():
+            return 0
+        self._quota_reset_tables()
+        day = self._quota_day_str()
+        with sqlite3.connect(self.db_path) as conn:
+            row = conn.execute(
+                'SELECT used FROM monitor_quota_budget WHERE quota_date = ?', (day,)
+            ).fetchone()
+        used = row[0] if row else 0
+        return max(0, self._MONITOR_DAILY_SEARCH_BUDGET - used)
+
+    def _mark_quota_depleted_today(self):
+        """标记今日配额已耗尽（持久化 + 内存 fail-closed 标志）。
+
+        一旦 YouTube 返回当日配额耗尽 reason（quotaExceeded / dailyLimitExceeded），
+        当天不应再发任何 search.list——把全局预算置满，使后续一切 _try_consume_quota
+        直接失败，实现「当日熔断」。
+
+        持久化失败时**绝不静默吞掉**：先设置内存标志（本进程立即 fail-closed 停发），
+        再对 DB 写入重试 3 次；全部失败则记 CRITICAL 日志。这样即使进程/磁盘异常，
+        当前实例也不会在熔断状态下继续烧配额，下一轮/另一进程读到持久化状态后也同样停。
+        """
+        self._quota_reset_tables()
+        day = self._quota_day_str()
+        # 先置内存标志：即便随后 DB 写入失败，本进程也停止发请求（fail-closed）
+        self._quota_depleted_day = day
+        self._last_fetch_quota_skipped = True
+        last_err = None
+        for attempt_i in range(3):
+            try:
+                with sqlite3.connect(self.db_path, timeout=30) as conn:
+                    conn.execute(
+                        'INSERT INTO monitor_quota_budget (quota_date, used) '
+                        'VALUES (?, ?) ON CONFLICT(quota_date) DO UPDATE SET used = ?',
+                        (day, self._MONITOR_DAILY_SEARCH_BUDGET, self._MONITOR_DAILY_SEARCH_BUDGET),
+                    )
+                return
+            except Exception as ex:
+                last_err = ex
+                time.sleep(0.05 * (attempt_i + 1))
+        logger.critical(
+            f"当日 search 配额熔断持久化失败（本进程已 fail-closed 停止发请求）：{last_err}"
+        )
+
+    def _is_search_consumer(self, c: Dict[str, Any]) -> bool:
+        """判断一个监控配置是否「实际消费 search.list」配额。
+
+        与 `_fetch_trending_videos` 的分流逻辑保持一致（权威谓词，单一来源）：
+        - 未启用 → 不消费；
+        - 有 `channel_ids` 且 `channel_mode == 'search'` → 走 `_fetch_channel_search_videos`（search.list）；
+        - 有 `channel_ids` 但 `channel_mode` 非 search（latest/historical）→ 走 playlist 模式，不消费 search；
+        - 无 `channel_ids`（普通关键词/全局检索）→ 走 `_fetch_search_videos`（search.list）。
+
+        因此「真正消费 search」的配置 = 启用 且 （无 channel_ids 或 channel_mode=='search'）。
+        注意：manual 配置同样会经由 `_fetch_trending_videos` 消费 search，故**不排除 manual**——
+        否则手动运行可先吃满全局桶、饿死自动配置（reviewer 指出的真实抢占场景）。
+        """
+        if not c.get('enabled'):
+            return False
+        channel_ids = (c.get('channel_ids') or '')
+        if isinstance(channel_ids, str) and channel_ids.strip():
+            return c.get('channel_mode') == 'search'
+        return True
+
+    def _manual_quota_pool_active(self) -> bool:
+        """返回今日是否已有手动 search 运行实际消费配额。"""
+        self._quota_reset_tables()
+        day = self._quota_day_str()
+        with sqlite3.connect(self.db_path) as conn:
+            row = conn.execute(
+                'SELECT used FROM monitor_quota_usage WHERE config_id = ? AND quota_date = ?',
+                (self._MANUAL_QUOTA_POOL_ID, day),
+            ).fetchone()
+        return bool(row and row[0] > 0)
+
+    def _quota_usage_identity(self, config_id):
+        """返回份额记账 ID，以及该调用是否属于手动配置。"""
+        try:
+            config = self.get_monitor_config(config_id)
+        except Exception:
+            config = None
+        is_manual = bool(config and config.get('schedule_type') == 'manual')
+        return (self._MANUAL_QUOTA_POOL_ID if is_manual else config_id), is_manual
+
+    def _per_config_share(self, include_manual: bool = False) -> int:
+        """返回单个自动消费者（或手动共享槽）当天的公平份额。"""
+        count = max(1, self._monitor_search_config_count(include_manual=include_manual) or 1)
+        return max(1, self._MONITOR_DAILY_SEARCH_BUDGET // count)
+
+    def _monitor_search_config_count(self, include_manual: bool = False):
+        """返回今日需分配 search.list 份额的有效消费槽数。
+
+        这是公平份额分母。谓词来自 `_is_search_consumer`（与分流逻辑同源），
+        因此只计入真正会调用 search.list 的自动配置；playlist/latest/
+        historical 频道配置不计入。手动配置不逐个预留：今日首次实际运行后，
+        所有手动搜索共用一个消费槽，从而不会让大量休眠的手动配置占用额度。
+
+        `include_manual=True` 用于手动请求的首次预扣：它在用量行尚未写入时就把
+        手动共享槽纳入分母，防止首次调用按全局 95 次的份额计算。
+        """
+        try:
+            configs = self.get_monitor_configs()
+        except Exception:
+            return 0
+        automatic_count = sum(
+            1 for c in configs
+            if c.get('schedule_type') == 'auto' and self._is_search_consumer(c)
+        )
+        manual_active = include_manual or self._manual_quota_pool_active()
+        return automatic_count + int(manual_active)
+
+    def _try_consume_quota(self, n=1, config_id=None):
+        """原子扣减 n 次 search 配额。
+
+        双层限流，既防超额又防单配置饿死其它配置（根因修复）：
+        1. **全局硬上限**：所有 search 消费者（auto / manual）共享一天 95 次，
+           单语句条件 UPDATE（used + n <= budget）跨线程 / 跨进程原子，绝不超过日配额。
+        2. **公平份额**：在全局桶之上，每个自动 search 配置拥有一个消费槽，
+           当天实际运行的手动 search 共用一个槽。份额为 `budget / 消费槽数`
+           （最少 1 次），高频或手动运行无法先吃光全局桶；从未运行的手动
+           配置也不会空占份额。
+           - 配置份额耗尽时回滚本次全局扣减，把额度让给其它配置（公平，不浪费）。
+           - 全局桶耗尽时直接返回 False（不回滚——额度已被其它配置合法占用）。
+           - 未传 config_id（历史兼容调用）仅受全局桶约束。
+
+        返回 True 表示扣减成功；False 表示今日配额（全局或本配置份额）已耗尽。
+        当日熔断（_mark_quota_depleted_today 把 used 置满）后此处自然返回 False。
+        """
+        self._quota_reset_tables()
+        day = self._quota_day_str()
+        # 纵深防御：若当日已 fail-closed 熔断（持久化失败时的内存兜底），直接拒绝，
+        # 不依赖 DB 读取（DB 写入失败时读到的仍是旧余额，会误放行）。
+        if getattr(self, '_quota_depleted_day', None) == day:
+            return False
+        share = None
+        usage_id = config_id
+        if config_id is not None:
+            usage_id, is_manual = self._quota_usage_identity(config_id)
+            share = self._per_config_share(include_manual=is_manual)
+        with sqlite3.connect(self.db_path, timeout=30) as conn:
+            conn.execute(
+                'INSERT INTO monitor_quota_budget (quota_date, used) VALUES (?, 0) '
+                'ON CONFLICT(quota_date) DO NOTHING', (day,)
+            )
+            # 全局硬上限
+            cur = conn.execute(
+                'UPDATE monitor_quota_budget SET used = used + ? '
+                'WHERE quota_date = ? AND used + ? <= ?',
+                (n, day, n, self._MONITOR_DAILY_SEARCH_BUDGET),
+            )
+            if cur.rowcount != 1:
+                return False  # 今日全局预算已耗尽
+            if share is not None:
+                conn.execute(
+                    'INSERT INTO monitor_quota_usage (config_id, quota_date, used) '
+                    'VALUES (?, ?, 0) ON CONFLICT(config_id, quota_date) DO NOTHING',
+                    (usage_id, day),
+                )
+                cur2 = conn.execute(
+                    'UPDATE monitor_quota_usage SET used = used + ? '
+                    'WHERE config_id = ? AND quota_date = ? AND used + ? <= ?',
+                    (n, usage_id, day, n, share),
+                )
+                if cur2.rowcount != 1:
+                    # 本配置当日公平份额耗尽：回滚本次全局扣减，让出额度给其它配置
+                    conn.execute(
+                        'UPDATE monitor_quota_budget SET used = MAX(0, used - ?) '
+                        'WHERE quota_date = ?', (n, day)
+                    )
+                    conn.commit()
+                    return False
+            conn.commit()
+        return True
+
     def _schedule_monitor(self, config_id, interval_minutes):
         """添加监控任务到调度器"""
         job_id = f"monitor_{config_id}"
@@ -1828,20 +2500,22 @@ class YouTubeMonitor:
         # 移除现有任务
         self._remove_schedule(config_id)
         
-        # 如果是自动调度，重新添加
+        # 如果是自动调度，重新添加（尊重用户配置的间隔，配额由共享每日预算兜底）
         if config_data.get('schedule_type') == 'auto' and config_data.get('enabled'):
-            self._schedule_monitor(config_id, config_data.get('schedule_interval', 120))
+            self._schedule_monitor(config_id, self._resolve_schedule_interval_minutes(config_data))
     
     def _remove_schedule(self, config_id):
-        """移除调度任务"""
+        """移除调度任务（含启动后立即检查任务）"""
         job_id = f"monitor_{config_id}"
-        
-        try:
-            if self.scheduler.get_job(job_id):
-                self.scheduler.remove_job(job_id)
-                logger.info(f"移除监控调度任务: {job_id}")
-        except Exception as e:
-            logger.error(f"移除调度任务失败: {str(e)}")
+        immediate_id = f"monitor_immediate_{config_id}"
+
+        for jid in (job_id, immediate_id):
+            try:
+                if self.scheduler.get_job(jid):
+                    self.scheduler.remove_job(jid)
+                    logger.info(f"移除监控调度任务: {jid}")
+            except Exception as e:
+                logger.error(f"移除调度任务失败: {jid}, 错误: {str(e)}")
     
     def get_monitor_history(self, config_id=None, limit=100):
         """获取监控历史记录"""
@@ -1927,8 +2601,13 @@ class YouTubeMonitor:
             logger.error(f"清除所有监控历史记录失败: {str(e)}")
             return False, f"清除历史记录失败: {str(e)}"
     
-    def start_all_schedules(self):
-        """启动所有自动调度的监控任务"""
+    def start_all_schedules(self, immediate=True):
+        """启动所有自动调度的监控任务。
+
+        immediate=True 时，对「此前不存在对应定时任务」的配置额外安排一次 15s 后的立即检查；
+        对已有定时任务（例如设置保存触发的重启）不再重复安排，避免每次保存都触发一次立即运行
+        从而绕过每日配额预算。该立即检查同样走 _fetch_search_videos，会计入跨配置每日预算。
+        """
         logger.info("开始启动所有自动调度的监控任务")
         
         configs = self.get_monitor_configs()
@@ -1937,8 +2616,26 @@ class YouTubeMonitor:
         logger.info(f"找到 {len(auto_configs)} 个启用的自动调度配置")
         
         for config in auto_configs:
-            logger.info(f"启动调度: {config['name']} (ID: {config['id']}), 间隔: {config['schedule_interval']}分钟")
-            self._schedule_monitor(config['id'], config['schedule_interval'])
+            # 尊重用户配置的调度间隔（而非强制每日），配额安全由共享每日预算兜底
+            job_existed = self.scheduler.get_job(f"monitor_{config['id']}") is not None
+            run_interval = self._resolve_schedule_interval_minutes(config)
+            logger.info(f"启动调度: {config['name']} (ID: {config['id']}), 间隔: {run_interval}分钟")
+            self._schedule_monitor(config['id'], run_interval)
+            # 仅当定时任务此前不存在时才安排「启动后立即检查」，避免每次保存都绕过每日预算
+            if immediate and not job_existed:
+                try:
+                    self.scheduler.add_job(
+                        func=self.run_monitor,
+                        trigger='date',
+                        run_date=datetime.now() + timedelta(seconds=15),
+                        args=[config['id']],
+                        id=f"monitor_immediate_{config['id']}",
+                        replace_existing=True,
+                        misfire_grace_time=600,
+                    )
+                    logger.info(f"已安排启动后立即检查: {config['name']} (ID: {config['id']})")
+                except Exception as e:
+                    logger.error(f"安排启动后立即检查失败: {str(e)}")
         
         if not self.scheduler.running:
             self.scheduler.start()

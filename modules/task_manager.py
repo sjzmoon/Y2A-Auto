@@ -13,7 +13,7 @@ import shutil
 import threading
 import gc
 import shlex
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from logging.handlers import RotatingFileHandler
 import re
 import unicodedata
@@ -23,13 +23,43 @@ from apscheduler.schedulers.base import SchedulerNotRunningError
 import queue
 from .utils import get_app_root_dir, get_app_subdir
 from .ffmpeg_manager import get_ffmpeg_path, get_ffprobe_path
-from .config_manager import normalize_video_cpu_preset
+from .subtitle_style import (
+    apply_style_overrides,
+    parse_style_overrides,
+    diagnose_style,
+)
+from .video_encoder_params import (
+    VUI_REPORT_NOTHING,
+    VUI_REPORT_USER_NO_VUI,
+    VUI_REPORT_USER_OWNS_CODEC,
+    VUI_REPORT_USER_VUI,
+    VUI_REPORT_WRITTEN,
+    build_audio_params,
+    build_encoder_params,
+    custom_params_vui_report,
+    format_quality_value,
+    normalize_color_metadata,
+    normalize_cpu_codec,
+    parse_encoder_config,
+    private_param_option_name,
+    recommend_quality,
+    resolve_color_metadata,
+)
 from .notifications import (
     EVENT_TASK_ADDED,
     EVENT_TASK_COMPLETED,
     EVENT_TASK_FAILED,
     NotificationEvent,
     emit_notification_event,
+)
+from .tag_presets import (
+    BILIBILI_TAG_LIMIT,
+    PLATFORM_ACFUN,
+    PLATFORM_BILIBILI,
+    is_preset_tags_effective,
+    merge_tags,
+    parse_preset_tags,
+    resolve_upload_tags,
 )
 import subprocess
 from typing import Any, Dict
@@ -74,6 +104,18 @@ DB_CONNECT_TIMEOUT_SECONDS = 10
 DB_BUSY_TIMEOUT_MS = 30000
 DB_WRITE_RETRY_TIMES = 5
 DB_WRITE_RETRY_SLEEP_SECONDS = 0.2
+METADATA_TRANSLATION_ERROR_CATEGORY = 'metadata_translation_failed'
+CONTENT_MODERATION_ERROR_CATEGORY = 'content_moderation_failed'
+
+# 字幕烧录超时估算参数（见 TaskManager._estimate_embed_timeout）。
+EMBED_TIMEOUT_MIN_SECONDS = 1800
+EMBED_TIMEOUT_MAX_SECONDS = 10800
+# libx265 的编码耗时实测约为同 preset 下 libx264 的 5 倍（仓库自带 FFmpeg
+# N-123313，带 subtitles 滤镜的真实烧录，1080p30 20s：veryfast 1.70s -> 8.44s）。
+# 若沿用 x264 的估算，长视频会被超时强杀；而 CPU 路径失败后只剩「x265 -> x264」
+# 一级降级，被超时杀掉时连这一级也救不回成片，只能整任务失败。故按实测倍数放大。
+EMBED_TIMEOUT_X265_FACTOR = 5.0
+EMBED_TIMEOUT_MAX_SECONDS_X265 = 28800
 
 
 def _convert_vtt_text_to_srt_text(vtt_content: str) -> str:
@@ -201,7 +243,9 @@ def _convert_vtt_text_to_srt_text(vtt_content: str) -> str:
             optimized_cues.append({
                 'start': previous_cue['start'],
                 'end': cue['end'],
-                'text': cue['text'],
+                # 保留带内联时间戳的完整滚动 cue；短 cue 只是 YouTube 的
+                # 窗口刷新标记，不能用它的文本覆盖前一个完整 cue。
+                'text': previous_cue['text'],
             })
             consumed_indices.add(index - 1)
             consumed_indices.add(index)
@@ -250,6 +294,8 @@ _TASK_CANCEL_LOCK = threading.Lock()
 _ACTIVE_TASK_IDS = set()
 _ACTIVE_TASKS_LOCK = threading.Lock()
 _TASK_SCHEDULING_LOCK = threading.RLock()
+# 全局 TaskProcessor 的创建、刷新和关闭必须串行，避免并发初始化出多个 scheduler。
+_GLOBAL_TASK_PROCESSOR_LOCK = threading.RLock()
 
 
 def get_task_cancel_event(task_id):
@@ -712,9 +758,277 @@ def _build_missing_translation_review_message(field_names) -> str:
     return f"自动翻译未完成：{'、'.join(readable)}仍缺少有效译文，任务已转入人工审核。"
 
 
+#: ``_run_subtitle_qc`` 的返回值之一：用户**主动关闭**了字幕质检。
+#: 必须与 ``None``（质检启用但没跑成：文件缺失 / 执行异常）区分开 —— 二者
+#: 混用会造成「关掉质检反而更严格」的反向回归。
+SUBTITLE_QC_DISABLED = 'disabled'
+
+
+def _is_asr_subtitle_artifact(task_id, subtitle_path) -> bool:
+    """判断某字幕文件是否来自 ASR（而非平台自带 / 人工提供）。
+
+    质检与「移出复用范围」都只应约束 ASR 产物：它才是幻觉与时间轴错位的高
+    风险来源。外部字幕走原有流程，既不增加 AI 调用成本，也不会被 ASR 的
+    历史标记误拦。
+
+    判据**只看文件名**（``asr_*.srt``）。任务级 ``subtitle_quality_state``
+    描述的是「ASR 产物的来源可靠度」，它不构成平台字幕的罪名：此前该状态为
+    ``degraded`` / ``failed`` 时本函数无条件返回 True，于是任务目录里一份
+    干净的 ``video.zh.srt`` 也会被送去做质检，被拒后还会被改名破坏
+    （``video.zh.srt`` → ``video.zh.rejected.txt``），用户既有产物直接丢失。
+    这与门控层 ``_embed_guard(..., asr_artifact=False)`` 刻意让外部字幕不受
+    质量结局约束的意图也自相矛盾。
+    """
+    try:
+        name = os.path.basename(str(subtitle_path or '')).lower()
+    except Exception:
+        return False
+    if not name:
+        return False
+    if name.startswith('asr_'):
+        return True
+    return name == f"asr_{str(task_id or '').lower()}.srt"
+
+
+def _candidate_subtitle_paths(task, task_dir: str) -> list:
+    """收集任务相关字幕文件路径，用于判断已烧录视频产物是否仍然新鲜。"""
+    paths = []
+    if isinstance(task, dict):
+        for key in ('subtitle_path_original', 'subtitle_path_translated'):
+            value = str(task.get(key) or '').strip()
+            if value:
+                paths.append(value)
+    for ext in ('.srt', '.vtt'):
+        paths.append(os.path.join(task_dir, f"asr_{os.path.basename(task_dir)}{ext}"))
+    try:
+        for name in os.listdir(task_dir):
+            if isinstance(name, str) and name.lower().endswith(('.srt', '.vtt')):
+                paths.append(os.path.join(task_dir, name))
+    except Exception:
+        pass
+    seen = set()
+    unique_paths = []
+    for path in paths:
+        if path and path not in seen:
+            seen.add(path)
+            unique_paths.append(path)
+    return unique_paths
+
+
 def _is_asr_enabled(config: dict) -> bool:
     """ASR总开关。"""
     return _as_bool(config.get('SPEECH_RECOGNITION_ENABLED', False))
+
+
+def _subtitle_block_reasons(
+    config: dict,
+    quality_state,
+    qc_failed,
+    *,
+    qc_cleared: bool = False,
+    qc_enabled=None,
+    qc_reason=None,
+) -> list:
+    """返回烧录拦截原因列表；空列表表示放行。
+
+    ``_subtitle_embed_allowed`` 与调用方的归因记录共用这套判定，避免两处
+    逻辑漂移出「拦截了但说不出为什么」的日志。
+
+    ``qc_enabled=None`` 时从 ``config['SUBTITLE_QC_ENABLED']`` 读取，因此
+    「关掉质检」的效果对直接调用本函数的代码同样可见，不需要每个调用点
+    自己解析开关。
+
+    ``qc_reason`` 是落库的 ``subtitle_qc_reason``（质检结论的归因）。
+    ``qc_unavailable`` 表示「质检**没跑成**」（字幕文件缺失 / 执行异常），它与
+    「质检给出明确失败结论」是两件事，必须分开判定：
+
+    - 「没跑成」只受逃生口 ``ASR_FAILURE_BLOCKS_EMBED`` 约束 —— README 承诺该
+      开关可放宽「质检没跑成」的拦截。此前它被折算成 ``subtitle_qc_failed=1``
+      后与明确失败混在一起，于是**逃生口在跨运行场景下无效**：上一轮按默认配置
+      落库的 ``qc_failed=1`` 会让用户打开逃生口重跑时仍被拦下。
+    - 明确失败结论任何时候都拦截。落库时若已存在明确失败，``subtitle_qc_reason``
+      会保留那条结论的原因（不会被写成 ``qc_unavailable``），因此上面这条规则
+      不会把历史失败洗白。
+
+    两个开关的作用域**互不重叠**，缺一不可：
+
+    - ``ASR_FAILURE_BLOCKS_EMBED=False``（逃生口）只放宽「ASR 来源结局」
+      （``failed`` / ``degraded``）与「质检没跑成」，**不放过**明确的质检失败
+      结论 —— 质检结论针对的是字幕文件内容本身，与 ASR 来源可靠度是两件事。
+    - ``SUBTITLE_QC_ENABLED=False``（``qc_enabled=False``）表示用户主动放弃
+      质检这道防线：此时既不再看历史 ``qc_failed``，也不再要求 ``degraded``
+      素材必须通过严格质检（否则「关掉质检」会变成「更严格」，与用户意图相反）。
+    """
+    asr_blocks = _as_bool(config.get('ASR_FAILURE_BLOCKS_EMBED', True))
+    if qc_enabled is None:
+        qc_enabled = _as_bool(config.get('SUBTITLE_QC_ENABLED', True))
+    qc_active = bool(qc_enabled)
+    state = str(quality_state or '').strip().lower()
+    qc_unavailable = str(qc_reason or '').strip().lower() == 'qc_unavailable'
+
+    reasons = []
+    if state == 'failed' and asr_blocks:
+        reasons.append('asr_quality_failed')
+    if qc_active and not qc_cleared:
+        if qc_unavailable:
+            if asr_blocks:
+                reasons.append('subtitle_qc_rejected')
+        elif _as_bool(qc_failed):
+            reasons.append('subtitle_qc_rejected')
+    if state == 'degraded' and asr_blocks and qc_active and not qc_cleared:
+        reasons.append('asr_quality_degraded_without_strict_qc')
+    return reasons
+
+
+#: 门控原因 → 落库的 ``subtitle_warning_message`` 取值。
+#: UI（``templates/partials/task_row.html``、``task_card.html``）按这些取值渲染
+#: tooltip，新增原因必须同步补映射，否则界面会退化成显示原始英文键名。
+SUBTITLE_BLOCK_WARNING_MESSAGES = {
+    'asr_quality_failed': 'asr_failed_block_embed',
+    'asr_quality_degraded_without_strict_qc': 'asr_degraded_block_embed',
+    'subtitle_qc_rejected': 'subtitle_qc_rejected',
+    'qc_unavailable': 'qc_unavailable',
+}
+
+
+def _block_reason_to_warning(reason) -> str:
+    """把门控原因翻译成落库用的警告文案。"""
+    return SUBTITLE_BLOCK_WARNING_MESSAGES.get(str(reason or '').strip(), 'asr_failed_block_embed')
+
+
+#: 表示「字幕被质量门控拒绝」的落库警告取值集合。
+#: 这些取值一旦出现在任务上，就说明本轮字幕没有烧进成片，因此字幕阶段
+#: **不得**被视为已完成（见 ``_is_subtitle_stage_rejected``）。
+SUBTITLE_BLOCK_WARNING_VALUES = frozenset(SUBTITLE_BLOCK_WARNING_MESSAGES.values())
+
+
+def _is_subtitle_stage_rejected(task, config=None) -> bool:
+    """字幕阶段是否被质量门控拒绝（因此不该被 checkpoint 标为已完成）。
+
+    判定必须与**烧录门控本身**同口径，否则同一份落库状态会得到两个相反结论，
+    后果是用户看得见的那种自相矛盾（R5-3）：
+
+    - 门控（``_subtitle_embed_allowed``）在逃生口 ``ASR_FAILURE_BLOCKS_EMBED=False``
+      打开时放行 ``qc_unavailable``（质检没跑成）；
+    - 而这里若只看 ``subtitle_qc_failed`` / ``quality_state`` / ``warning_message``，
+      同一份 ``{qc_failed:1, reason:'qc_unavailable'}`` 仍被判「被拒」→
+      ``_get_completed_stages`` 每轮都剔除 ``translate_subtitle`` →
+      入口处的「跳过字幕处理（checkpoint 已完成）」永远不成立 →
+      **每轮重跑都重做 ASR**。这正是 ``_mark_subtitle_qc_unavailable`` 的
+      docstring 说要消除的行为，逃生口等于只做了一半。
+
+    因此：``config`` 可用时直接复用门控裁决（``not _subtitle_embed_allowed(...)``），
+    门控放行即视为「字幕阶段没有被拒」。``config`` 未知时（例如模块级工具函数在
+    没有配置的上下文里调用）退回只按任务字段判定的保守口径：宁可多跑一轮字幕
+    阶段，也不把「被拒绝的字幕」当成已完成而永久跳过。
+
+    注意「跳过字幕阶段」不会连带丢掉烧录：上传前阶段
+    （``_prepare_subtitle_for_upload``）按同一门控独立裁决、并会在需要时补做烧录
+    （「检测到已存在翻译字幕，仅补做烧录」），因此本判定放行换来的是
+    「不重跑 ASR」而不是「成片没有字幕」。
+    """
+    if not task:
+        return False
+    if config is None:
+        return _subtitle_rejection_recorded_on_task(task)
+    return not _subtitle_embed_allowed(
+        config,
+        task.get('subtitle_quality_state'),
+        task.get('subtitle_qc_failed'),
+        # qc_reason 必须一并传入：``qc_unavailable``（质检没跑成）与「明确的质检
+        # 失败结论」在门控里是两件事，逃生口只放宽前者。
+        qc_reason=task.get('subtitle_qc_reason'),
+    )
+
+
+def _subtitle_rejection_recorded_on_task(task) -> bool:
+    """仅凭任务字段判断「字幕阶段被拦过」（配置未知时的保守判定）。
+
+    覆盖三类信号，缺一不可：
+
+    - ``subtitle_qc_failed == 1``：质检给出了明确失败结论；
+    - ``subtitle_quality_state == 'failed'``：ASR/VAD 来源不可信；
+    - ``subtitle_warning_message`` 落在拦截取值集合内：包含**质检不可用**
+      （``qc_unavailable``）。这条尤其关键 —— 质检没跑成时不会有
+      ``subtitle_qc_failed`` 结论，若只认布尔字段，该路径的拦截不会阻止
+      checkpoint 把字幕阶段标记完成，用户重跑就被永久跳过。
+    """
+    if not task:
+        return False
+    if task.get('subtitle_qc_failed') == 1:
+        return True
+    if str(task.get('subtitle_quality_state') or '').strip().lower() == 'failed':
+        return True
+    warning = str(task.get('subtitle_warning_message') or '').strip().lower()
+    return warning in SUBTITLE_BLOCK_WARNING_VALUES
+
+
+def _subtitle_embed_allowed(
+    config: dict,
+    quality_state,
+    qc_failed,
+    *,
+    qc_cleared: bool = False,
+    qc_enabled=None,
+    qc_reason=None,
+    task_logger=None,
+) -> bool:
+    """统一烧录门控：决定当前字幕是否允许烧进成片。
+
+    - ``quality_state == 'failed'``：ASR/VAD 来源不可信，拒绝烧录；
+    - ``quality_state == 'degraded'``：字幕来源退化，必须本次通过严格质检才放行；
+    - ``qc_failed`` 为真且本次未通过质检：拒绝烧录；
+    - ``qc_reason == 'qc_unavailable'``：质检没跑成，只受逃生口约束（见
+      ``_subtitle_block_reasons``）。
+
+    这是「VAD/ASR 已报错却照样烧录」的修复点：此前 ``asr_warning_message``
+    只写不读，告警与烧录决策之间没有任何连接边。
+    判定细节与开关作用域见 ``_subtitle_block_reasons``。
+    """
+    reasons = _subtitle_block_reasons(
+        config, quality_state, qc_failed,
+        qc_cleared=qc_cleared, qc_enabled=qc_enabled, qc_reason=qc_reason,
+    )
+    if not reasons:
+        return True
+
+    if task_logger is not None:
+        try:
+            task_logger.warning(
+                "字幕烧录被门控拦截: quality_state=%s, qc_failed=%s, qc_cleared=%s, "
+                "asr_blocks=%s, qc_enabled=%s, reasons=%s",
+                str(quality_state or '').strip().lower() or 'ok',
+                bool(_as_bool(qc_failed)),
+                bool(qc_cleared),
+                bool(_as_bool(config.get('ASR_FAILURE_BLOCKS_EMBED', True))),
+                bool(_as_bool(config.get('SUBTITLE_QC_ENABLED', True))
+                     if qc_enabled is None else qc_enabled),
+                reasons,
+            )
+        except Exception:
+            pass
+    return False
+
+
+def _qc_result_allows_embed(qc_result, config) -> bool:
+    """质检三态 + 逃生口 → 是否允许烧录：三个调用点的**唯一**判定入口。
+
+    - ``True``：本次质检通过 → 放行；
+    - ``SUBTITLE_QC_DISABLED``：用户主动关闭质检 → 放行；
+    - ``None``：质检启用但没跑成（文件缺失 / 执行异常）→ 只有逃生口
+      ``ASR_FAILURE_BLOCKS_EMBED=False`` 打开时才放行；
+    - ``False``：明确的质检失败结论 → 任何情况下都拦截（逃生口不适用）。
+
+    为什么必须收口到一处：此前三个调用点各写一份判定，其中上传前那条路径
+    （``_prepare_subtitle_for_upload``）完全不读逃生口，于是同一份 ``asr_*.srt``
+    会因为「走哪条分支 / 哪个阶段」而得到相反结论 —— README 承诺该开关可放宽
+    「质检没跑成」的拦截，实际上只在部分路径成立。
+    """
+    if qc_result is True or qc_result is SUBTITLE_QC_DISABLED:
+        return True
+    if qc_result is None:
+        return not _as_bool((config or {}).get('ASR_FAILURE_BLOCKS_EMBED', True))
+    return False
 
 
 def _parse_pipeline_checkpoint(raw_value):
@@ -734,7 +1048,13 @@ def _parse_pipeline_checkpoint(raw_value):
     }
 
 
-def _infer_completed_stages_from_task(task):
+def _infer_completed_stages_from_task(task, config=None):
+    """从任务字段推断已完成阶段（checkpoint 之外的兜底来源）。
+
+    ``config`` 只影响字幕阶段的判定：它会被传给 ``_is_subtitle_stage_rejected``
+    用于与烧录门控同口径（逃生口 / 质检开关）。为 ``None`` 时退回保守口径，
+    不给调用方新增必填参数。
+    """
     if not task:
         return set()
 
@@ -772,8 +1092,18 @@ def _infer_completed_stages_from_task(task):
     elif isinstance(video_path, str) and video_path and os.path.exists(video_path):
         completed.add(PIPELINE_STAGE_DOWNLOAD_VIDEO)
 
-    # 字幕：任一字幕路径存在且文件存在
-    for key in ('subtitle_path_original', 'subtitle_path_translated'):
+    # 字幕：译文路径存在才无条件认定完成。若被质量门控拒绝（质检失败 / 质检不可用
+    # / ASR 质量结局 failed），不得把字幕阶段推断为已完成 —— 否则任务重跑会被
+    # checkpoint 永久跳过，既拿不到新字幕，也无法重新质检。
+    # 判定与烧录门控同口径：逃生口打开时「质检没跑成」不再算被拒（门控会放行烧录），
+    # 否则用户每轮重跑都会重做 ASR（见 _is_subtitle_stage_rejected）。
+    subtitle_rejected = _is_subtitle_stage_rejected(task, config)
+    subtitle_keys = (
+        ('subtitle_path_translated',)
+        if subtitle_rejected
+        else ('subtitle_path_original', 'subtitle_path_translated')
+    )
+    for key in subtitle_keys:
         p = task.get(key)
         if isinstance(p, str) and p and os.path.exists(p):
             completed.add(PIPELINE_STAGE_TRANSLATE_SUBTITLE)
@@ -787,10 +1117,38 @@ def _infer_completed_stages_from_task(task):
     return completed
 
 
-def _get_completed_stages(task):
+def _needs_cover_moderation(task, config=None):
+    config = config or {}
+    if (not task or not config.get('CONTENT_MODERATION_ENABLED', False)
+            or not config.get('CONTENT_MODERATION_COVER_ENABLED', False)):
+        return False
+    moderation = _safe_json_loads(task.get('moderation_result'), {})
+    cover = moderation.get('cover') if isinstance(moderation, dict) else None
+    if not isinstance(cover, dict) or not isinstance(cover.get('pass'), bool):
+        return True
+    if cover['pass']:
+        return cover.get('status') != 'passed'
+    return cover.get('status') != 'rejected'
+
+
+def _get_completed_stages(task, config=None):
     cp = _parse_pipeline_checkpoint(task.get(PIPELINE_CHECKPOINT_FIELD) if task else None)
     completed = set(cp.get('completed', []) or [])
-    completed |= _infer_completed_stages_from_task(task)
+    completed |= _infer_completed_stages_from_task(task, config)
+    # Legacy placeholders and disabled cover checks cannot satisfy the new policy.
+    if _needs_cover_moderation(task, config):
+        completed.discard(PIPELINE_STAGE_MODERATE_CONTENT)
+    # 差集修正：checkpoint 只能做并集，而 ``_infer_completed_stages_from_task``
+    # 只能**加**阶段、无法移除 checkpoint 里已有的项。于是「上一轮已写入
+    # translate_subtitle、本轮被门控拒绝」的任务仍会带着该阶段被判定完成，
+    # 用户即便修好配置重跑也只会打印「跳过字幕处理（checkpoint 已完成）」。
+    # 这里显式剔除；调用方会把本函数结果写回 checkpoint，因此 DB 里的陈旧项
+    # 也会随之被清理，不需要额外的迁移。
+    # ``config`` 必须一路传下去：剔除判定与烧录门控同口径（见
+    # ``_is_subtitle_stage_rejected``），否则逃生口打开时会出现「门控放行烧录、
+    # checkpoint 却每轮把字幕阶段判为未完成」的自相矛盾。
+    if _is_subtitle_stage_rejected(task, config):
+        completed.discard(PIPELINE_STAGE_TRANSLATE_SUBTITLE)
     return completed
 
 
@@ -865,9 +1223,20 @@ def recover_interrupted_tasks_to_pending():
                 recovered += 1
                 continue
 
-            # 其他处理中状态：恢复为 pending，由流水线根据checkpoint跳过已完成阶段
+            # 其他处理中状态：恢复为 pending，由流水线根据checkpoint跳过已完成阶段。
+            # 同时清理上一轮的字幕质检/质量结局标记，否则这些与任务终身绑定的旧标记
+            # 会让恢复后的任务永久跳过字幕生成（既拿不到新字幕，也无法重新质检）。
             conn.execute(
-                'UPDATE tasks SET status = ?, updated_at = ? WHERE id = ?',
+                '''UPDATE tasks
+                   SET status = ?, updated_at = ?,
+                       subtitle_qc_failed = 0,
+                       subtitle_qc_reason = NULL,
+                       subtitle_qc_score = NULL,
+                       subtitle_qc_checked_at = NULL,
+                       subtitle_quality_state = NULL,
+                       asr_warning_message = NULL,
+                       subtitle_warning_message = NULL
+                   WHERE id = ?''',
                 (TASK_STATES['PENDING'], now_str, task_id)
             )
             recovered += 1
@@ -962,7 +1331,7 @@ def publish_task_event(event_type='refresh', data=None):
     event_payload = {
         'type': event_type,
         'data': data or {},
-        'timestamp': datetime.utcnow().isoformat()
+        'timestamp': datetime.now(timezone.utc).replace(tzinfo=None).isoformat()
     }
     _emit_task_event(event_payload)
 
@@ -1039,12 +1408,14 @@ def init_db():
         metadata_json_path_local TEXT,
         moderation_result TEXT,  -- JSON
         error_message TEXT,
+        error_category TEXT,
         pipeline_checkpoint TEXT,  -- JSON: 断点续跑已完成阶段
         upload_progress TEXT,  -- 上传进度
         acfun_upload_response TEXT,
         bilibili_upload_response TEXT,
         asr_warning_message TEXT,  -- ASR/VAD阶段的非致命警告（如vad_low_coverage），不影响上传流程
-        subtitle_warning_message TEXT  -- 字幕处理阶段的非致命警告（如烧录失败），不影响上传流程
+        subtitle_warning_message TEXT,  -- 字幕处理阶段的非致命警告（如烧录失败），不影响上传流程
+        subtitle_quality_state TEXT  -- ASR质量结局（ok/degraded/failed），failed时禁止烧录字幕
     )
     ''')
     
@@ -1090,6 +1461,24 @@ def init_db():
         if 'pipeline_checkpoint' not in columns:
             cursor.execute("ALTER TABLE tasks ADD COLUMN pipeline_checkpoint TEXT")
             logger.info("数据库升级：添加pipeline_checkpoint字段")
+            conn.commit()
+
+        if 'error_category' not in columns:
+            cursor.execute("ALTER TABLE tasks ADD COLUMN error_category TEXT")
+            cursor.execute(
+                """
+                UPDATE tasks
+                SET error_category = ?
+                WHERE status = ?
+                  AND error_category IS NULL
+                  AND (
+                    error_message LIKE '自动翻译失败%'
+                    OR error_message LIKE '自动翻译未完成%'
+                  )
+                """,
+                (METADATA_TRANSLATION_ERROR_CATEGORY, TASK_STATES['AWAITING_REVIEW'])
+            )
+            logger.info("数据库升级：添加error_category字段并迁移历史翻译失败任务")
             conn.commit()
 
         if 'upload_target' not in columns:
@@ -1254,6 +1643,13 @@ def init_db():
             logger.info("数据库升级：添加subtitle_warning_message字段")
             conn.commit()
 
+        cursor.execute("PRAGMA table_info(tasks)")
+        columns = [row[1] for row in cursor.fetchall()]
+        if 'subtitle_quality_state' not in columns:
+            cursor.execute("ALTER TABLE tasks ADD COLUMN subtitle_quality_state TEXT")
+            logger.info("数据库升级：添加subtitle_quality_state字段")
+            conn.commit()
+
         # 数据迁移：将 error_message 中纯 ASR/VAD 警告 token 挪至 asr_warning_message，清空 error_message
         cursor.execute(
             "SELECT 1 FROM schema_migrations WHERE migration_key = ? LIMIT 1",
@@ -1399,7 +1795,17 @@ def update_task(task_id, silent=False, **kwargs):
     # 记录状态变化
     status_changed = 'status' in kwargs
     new_status = kwargs.get('status') if status_changed else None
-    
+
+    # 放弃操作由调用方通过 FAILED + 用户主动放弃任务表示。先设置取消事件，
+    # 这样活动 worker 在最终状态写入前仍可观察到取消请求。
+    abandon_requested = (
+        status_changed
+        and new_status == TASK_STATES['FAILED']
+        and '主动放弃' in str(kwargs.get('error_message') or '')
+    )
+    if abandon_requested:
+        request_task_cancel(task_id)
+
     # 添加更新时间
     kwargs['updated_at'] = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
 
@@ -1433,12 +1839,14 @@ def update_task(task_id, silent=False, **kwargs):
         'metadata_json_path_local': 'metadata_json_path_local = ?',
         'moderation_result': 'moderation_result = ?',
         'error_message': 'error_message = ?',
+        'error_category': 'error_category = ?',
         'pipeline_checkpoint': 'pipeline_checkpoint = ?',
         'upload_progress': 'upload_progress = ?',
         'acfun_upload_response': 'acfun_upload_response = ?',
         'bilibili_upload_response': 'bilibili_upload_response = ?',
         'asr_warning_message': 'asr_warning_message = ?',
         'subtitle_warning_message': 'subtitle_warning_message = ?',
+        'subtitle_quality_state': 'subtitle_quality_state = ?',
     }
 
     # 过滤掉不在白名单中的列
@@ -1447,6 +1855,21 @@ def update_task(task_id, silent=False, **kwargs):
 
     if not filtered_kwargs:
         return False
+
+    # 取消请求发出后，活动 worker 可能仍从旧快照继续执行；禁止其把任务写回
+    # READY_FOR_UPLOAD/COMPLETED 等状态。FAILED 是取消协议的统一终态，仍允许写入。
+    # 状态写入期间持有取消锁，保证“检查事件 -> SQL 提交”不可被 abandon 插入。
+    cancel_guard_acquired = False
+    if status_changed:
+        _TASK_CANCEL_LOCK.acquire()
+        cancel_guard_acquired = True
+    if status_changed and new_status != TASK_STATES['FAILED']:
+        event = _TASK_CANCEL_FLAGS.get(task_id)
+        if event and event.is_set():
+            _TASK_CANCEL_LOCK.release()
+            cancel_guard_acquired = False
+            logger.info(f"任务 {task_id} 已请求取消，忽略状态回写: {new_status}")
+            return False
 
     # 构建SQL更新语句
     set_clause = ', '.join(ALLOWED_COLUMNS[key] for key, _ in filtered_items)
@@ -1539,6 +1962,8 @@ def update_task(task_id, silent=False, **kwargs):
                 return False
     finally:
         conn.close()
+        if cancel_guard_acquired:
+            _TASK_CANCEL_LOCK.release()
 
 def get_task(task_id):
     """
@@ -1745,8 +2170,12 @@ def _get_task_download_dir_real(task_id):
     return task_dir_real
 
 
-def _is_upload_stage_failure(task):
-    """判断失败任务是否更适合直接重试上传，而不是重跑处理流水线。"""
+def _is_upload_stage_failure(task, config=None):
+    """判断失败任务是否更适合直接重试上传，而不是重跑处理流水线。
+
+    ``config`` 透传给 ``_get_completed_stages``，使字幕阶段是否算完成与烧录门控
+    保持同一口径（见 ``_is_subtitle_stage_rejected``）。
+    """
     if not task:
         return False
 
@@ -1766,7 +2195,7 @@ def _is_upload_stage_failure(task):
     if any(marker in error_text for marker in upload_markers):
         return True
 
-    completed = _get_completed_stages(task)
+    completed = _get_completed_stages(task, config)
     return PIPELINE_STAGE_DOWNLOAD_VIDEO in completed and PIPELINE_STAGE_TRANSLATE_SUBTITLE in completed
 
 
@@ -1820,7 +2249,7 @@ def retry_failed_tasks(config=None):
             )
             continue
 
-        if _is_upload_stage_failure(task):
+        if _is_upload_stage_failure(task, config):
             update_task(
                 task_id,
                 silent=True,
@@ -1859,6 +2288,98 @@ def retry_failed_tasks(config=None):
         'failed_ids': failed_ids
     }
 
+
+def is_metadata_translation_retryable(task):
+    """判断人工审核任务是否由元数据自动翻译失败导致。"""
+    if not task or task.get('status') != TASK_STATES['AWAITING_REVIEW']:
+        return False
+
+    return task.get('error_category') == METADATA_TRANSLATION_ERROR_CATEGORY
+
+
+def get_metadata_translation_retry_block_reason(task, config) -> str | None:
+    """返回当前配置下不能重新翻译的原因；可重试时返回 None。"""
+    config = config or {}
+    can_translate_title = (
+        _as_bool(config.get('TRANSLATE_TITLE', True))
+        and bool(_normalize_task_text(task.get('video_title_original')))
+    )
+    can_translate_description = (
+        _as_bool(config.get('TRANSLATE_DESCRIPTION', True))
+        and bool(_normalize_task_text(task.get('description_original')))
+    )
+    if not can_translate_title and not can_translate_description:
+        return '当前未启用可用的标题或简介自动翻译，无法重新翻译。'
+    if not _normalize_task_text(config.get('OPENAI_API_KEY')):
+        return '未配置 OpenAI API Key，无法重新翻译。'
+    return None
+
+
+def retry_metadata_translation_task(task_id, config=None):
+    """重置元数据翻译及其下游阶段，并重新调度任务。"""
+    task = get_task(task_id)
+    if not is_metadata_translation_retryable(task):
+        return False
+    if get_metadata_translation_retry_block_reason(task, config):
+        return False
+    if _is_task_active(task_id):
+        logger.warning(f"任务 {task_id} 仍在运行，拒绝重新调度元数据翻译")
+        return False
+
+    reset_stages = {
+        PIPELINE_STAGE_TRANSLATE_CONTENT,
+        PIPELINE_STAGE_GENERATE_TAGS,
+        PIPELINE_STAGE_RECOMMEND_PARTITION,
+        PIPELINE_STAGE_MODERATE_CONTENT,
+    }
+    checkpoint = _parse_pipeline_checkpoint(task.get(PIPELINE_CHECKPOINT_FIELD))
+    remaining_stages = [
+        stage for stage in checkpoint.get('completed', [])
+        if stage not in reset_stages
+    ]
+    reset_checkpoint = json.dumps({
+        'version': checkpoint.get('version', 1),
+        'completed': remaining_stages,
+        'updated_at': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+    }, ensure_ascii=False)
+
+    reset_values = {
+        'status': TASK_STATES['PENDING'],
+        'video_title_translated': '',
+        'description_translated': '',
+        'tags_generated': None,
+        'recommended_partition_id': None,
+        'recommended_partition_id_acfun': None,
+        'recommended_partition_id_bilibili': None,
+        'selected_partition_id': None,
+        'selected_partition_id_acfun': None,
+        'selected_partition_id_bilibili': None,
+        'moderation_result': None,
+        'error_message': None,
+        'error_category': None,
+        'pipeline_checkpoint': reset_checkpoint,
+        'upload_progress': None,
+    }
+    rollback_values = {
+        key: task.get(key)
+        for key in reset_values
+        if key != 'status'
+    }
+    rollback_values['status'] = task.get('status')
+
+    if not update_task(task_id, silent=True, **reset_values):
+        return False
+
+    try:
+        if start_task(task_id, config):
+            return True
+    except Exception as exc:
+        logger.error(f"重新调度元数据翻译任务 {task_id} 出错: {exc}")
+
+    if not update_task(task_id, silent=True, **rollback_values):
+        logger.warning(f"重新调度元数据翻译任务 {task_id} 失败，且状态回滚失败")
+    return False
+
 def delete_task_files(task_id):
     """
     删除任务相关文件
@@ -1881,7 +2402,7 @@ def delete_task_files(task_id):
             logger.info(f"任务 {task_id} 的下载目录已删除: {task_dir_real}")
         except Exception as e:
             logger.error(f"删除任务 {task_id} 的下载目录失败: {str(e)}")
-            # 不直接返回False，尝试继续删除其他文件
+            return False
 
     # 封面图片现在保存在downloads目录中，无需单独删除
 
@@ -1943,10 +2464,18 @@ def reset_stuck_tasks(skip_active=False, cancel_active=False):
                     )
                     continue
                 
-                # 重置为失败状态
+                # 重置为失败状态；同时清理字幕质检/质量结局标记，
+                # 避免重跑时被残留标记永久锁死。
                 conn.execute('''
                     UPDATE tasks 
-                    SET status = ?, error_message = ?, updated_at = ?
+                    SET status = ?, error_message = ?, updated_at = ?,
+                        subtitle_qc_failed = 0,
+                        subtitle_qc_reason = NULL,
+                        subtitle_qc_score = NULL,
+                        subtitle_qc_checked_at = NULL,
+                        subtitle_quality_state = NULL,
+                        asr_warning_message = NULL,
+                        subtitle_warning_message = NULL
                     WHERE id = ?
                 ''', (TASK_STATES['FAILED'], 
                       f"任务超时重置 (原状态: {old_status})",
@@ -1984,8 +2513,11 @@ def validate_cookies(cookies_path, service_name="Unknown"):
         
         # 基本格式验证
         if content.startswith('# Netscape HTTP Cookie File') or '\t' in content:
-            # Netscape格式
-            lines = [line for line in content.split('\n') if line.strip() and not line.startswith('#')]
+            # Netscape格式（#HttpOnly_ 前缀行是带 HttpOnly 标志的合法数据行，不算注释）
+            lines = [
+                line for line in content.split('\n')
+                if line.strip() and (not line.startswith('#') or line.startswith('#HttpOnly_'))
+            ]
             if not lines:
                 return False, "Netscape格式cookies文件没有有效的cookie条目"
             logger.debug(f"{service_name} Netscape格式cookies, {len(lines)} 个条目")
@@ -1997,6 +2529,15 @@ def validate_cookies(cookies_path, service_name="Unknown"):
                 return False, "JSON格式cookies文件为空数组"
             logger.debug(f"{service_name} JSON格式cookies, {len(cookies_data)} 个条目")
         else:
+            # YouTube 允许 CSV / 空格分隔的文本表格格式，由后续的自动转换处理
+            if service_name == "YouTube":
+                try:
+                    from modules.tools.convert_cookies import convert_to_netscape_lines
+                    if convert_to_netscape_lines(content) is not None:
+                        logger.debug(f"{service_name} 文本表格格式cookies可自动转换为Netscape")
+                        return True, "Cookies文件格式正确"
+                except Exception:
+                    pass
             logger.warning(f"{service_name} Cookies文件格式不明")
             return False, "Cookies文件格式不明"
         
@@ -2043,15 +2584,20 @@ class TaskProcessor:
             f"最大并发上传: {self._current_max_concurrent_uploads}"
         )
 
-        # 断点续跑：仅在进程生命周期内执行一次，避免配置变更重建处理器时干扰运行中任务
-        global _RESUME_RECOVERY_DONE
-        if not _RESUME_RECOVERY_DONE:
-            try:
-                recover_interrupted_tasks_to_pending()
-            finally:
-                _RESUME_RECOVERY_DONE = True
+        try:
+            # 断点续跑：仅在进程生命周期内执行一次，避免配置变更重建处理器时干扰运行中任务
+            global _RESUME_RECOVERY_DONE
+            if not _RESUME_RECOVERY_DONE:
+                try:
+                    recover_interrupted_tasks_to_pending()
+                finally:
+                    _RESUME_RECOVERY_DONE = True
 
-        self._register_periodic_jobs()
+            self._register_periodic_jobs()
+        except Exception:
+            # scheduler 已启动但初始化后续步骤失败时，必须回收它再向调用方抛错。
+            self.shutdown()
+            raise
 
     def _register_periodic_jobs(self):
         """注册或刷新周期性任务。"""
@@ -2123,9 +2669,10 @@ class TaskProcessor:
 
     def refresh_config(self, config=None):
         """刷新运行时配置，而不是重建处理器实例。"""
-        self.config = dict(config or {})
-        self._register_periodic_jobs()
-        self._refresh_runtime_limits(force=False)
+        with _GLOBAL_TASK_PROCESSOR_LOCK:
+            self.config = dict(config or {})
+            self._register_periodic_jobs()
+            self._refresh_runtime_limits(force=False)
 
     def _enqueue_task_retry(self, task_id, delay_seconds=2):
         """为未抢到执行位的任务注册一次延迟重试，避免创建等待线程。"""
@@ -2153,17 +2700,18 @@ class TaskProcessor:
     
     def shutdown(self):
         """安全关闭调度器"""
-        try:
-            if self.scheduler:
-                # 防止对未运行的调度器调用shutdown引发异常
-                self.scheduler.shutdown(wait=False)
-        except SchedulerNotRunningError:
-            # 已经停止则忽略
-            pass
-        except Exception as e:
-            logger.warning(f"关闭任务处理器时发生异常: {e}")
-        finally:
-            logger.info("任务处理器已关闭")
+        with _GLOBAL_TASK_PROCESSOR_LOCK:
+            try:
+                if self.scheduler:
+                    # 防止对未运行的调度器调用shutdown引发异常
+                    self.scheduler.shutdown(wait=False)
+            except SchedulerNotRunningError:
+                # 已经停止则忽略
+                pass
+            except Exception as e:
+                logger.warning(f"关闭任务处理器时发生异常: {e}")
+            finally:
+                logger.info("任务处理器已关闭")
     
     def schedule_task(self, task_id):
         """
@@ -2318,7 +2866,7 @@ class TaskProcessor:
 
             _raise_if_cancelled(task_id, task_logger)
             # 断点续跑：读取checkpoint + 根据现有任务字段推断已完成阶段
-            completed_stages = _get_completed_stages(task)
+            completed_stages = _get_completed_stages(task, getattr(self, 'config', None))
             # 将推断结果写回checkpoint（幂等），使后续重启更稳定
             try:
                 _persist_pipeline_checkpoint(task_id, completed_stages)
@@ -2396,7 +2944,10 @@ class TaskProcessor:
                         return
                 _raise_if_cancelled(task_id, task_logger)
 
-            if self.config.get('GENERATE_TAGS', True):
+            # 预设标签生效时也要跑这一阶段：关闭「自动生成标签」但启用预设时，
+            # 该阶段负责把预设标签落到任务上（任务卡展示、分区推荐上下文、checkpoint
+            # 与上传路径口径一致），此时函数内部不会调用标签 AI。
+            if self.config.get('GENERATE_TAGS', True) or is_preset_tags_effective(self.config):
                 if PIPELINE_STAGE_GENERATE_TAGS in completed_stages:
                     task_logger.info("跳过标签生成（checkpoint已完成）")
                 else:
@@ -2931,6 +3482,13 @@ class TaskProcessor:
             'OPENAI_BASE_URL': self.config.get('OPENAI_BASE_URL', ''),
             'OPENAI_MODEL_NAME': self.config.get('OPENAI_MODEL_NAME', 'gpt-3.5-turbo'),
             'OPENAI_THINKING_ENABLED': self.config.get('OPENAI_THINKING_ENABLED', False),
+            'OPENAI_REASONING_EFFORT': self.config.get('OPENAI_REASONING_EFFORT', 'auto'),
+            'OPENAI_TIMEOUT_SECONDS': self.config.get('OPENAI_TIMEOUT_SECONDS', 600),
+            'AI_FAILOVER_TIMEOUT_SECONDS': self.config.get('AI_FAILOVER_TIMEOUT_SECONDS', 8),
+            # 兜底端点：显式透传，确保 get_ai_client 能拿到（统一客户端也会从全局配置补齐）
+            'FALLBACK_OPENAI_API_KEY': self.config.get('FALLBACK_OPENAI_API_KEY', ''),
+            'FALLBACK_OPENAI_BASE_URL': self.config.get('FALLBACK_OPENAI_BASE_URL', ''),
+            'FALLBACK_OPENAI_MODEL_NAME': self.config.get('FALLBACK_OPENAI_MODEL_NAME', ''),
             # 可选：允许用户配置固定分区ID，确保一次命中
             'FIXED_PARTITION_ID': self.config.get('FIXED_PARTITION_ID', ''),
         }
@@ -2971,6 +3529,7 @@ class TaskProcessor:
         if translated.get('success'):
             if updates:
                 updates['error_message'] = None
+                updates['error_category'] = None
                 update_task(task_id, **updates)
             task_logger.info("翻译完成")
             return True
@@ -2979,6 +3538,7 @@ class TaskProcessor:
         updates.update({
             'status': TASK_STATES['AWAITING_REVIEW'],
             'error_message': review_message,
+            'error_category': METADATA_TRANSLATION_ERROR_CATEGORY,
         })
         update_task(task_id, **updates)
         task_logger.warning(review_message)
@@ -3001,6 +3561,7 @@ class TaskProcessor:
             task_id,
             status=TASK_STATES['AWAITING_REVIEW'],
             error_message=missing_message,
+            error_category=METADATA_TRANSLATION_ERROR_CATEGORY,
             upload_progress=None,
         )
         return False
@@ -3011,18 +3572,89 @@ class TaskProcessor:
         if not task:
             task_logger.error("任务不存在")
             return False
-        
-        # 检查是否已经有ASR QC失败的记录，如果失败则跳过所有字幕处理
-        if task.get('subtitle_qc_failed') == 1:
-            task_logger.warning("检测到字幕质检已失败，跳过字幕翻译/烧录流程")
-            return True
-        
+
         translation_enabled = _as_bool(self.config.get('SUBTITLE_TRANSLATION_ENABLED', False))
         config_embed_enabled = _as_bool(self.config.get('SUBTITLE_EMBED_IN_VIDEO', True))
         if embed_in_video_override is None:
             should_embed_subtitle = config_embed_enabled
         else:
             should_embed_subtitle = bool(embed_in_video_override)
+
+        # 烧录门控状态。质检失败不再直接短路整个字幕流程，否则任务重跑会被
+        # 旧标记永久锁死、永远拿不到新字幕；改为在每次烧录前统一裁决。
+        embed_quality_state = str(task.get('subtitle_quality_state') or '').strip().lower() or 'ok'
+        qc_failed = task.get('subtitle_qc_failed') == 1
+        # 质检结论的归因：「qc_unavailable」表示「没跑成」，门控对它只按逃生口裁决，
+        # 与明确的失败结论分开（见 _subtitle_block_reasons）。
+        qc_reason = task.get('subtitle_qc_reason')
+        qc_cleared = False
+        # ASR_FAILURE_BLOCKS_EMBED=False 时置真：本轮 ASR 产物按旧行为放行烧录。
+        escape_hatch_active = False
+        # 首个烧录拦截归因。质检闸门写入的 qc_unavailable / subtitle_qc_rejected
+        # 必须比外层兜底的 asr_failed_block_embed 更精确，不能被覆盖。
+        block_reason = None
+
+        def _embed_guard(subtitle_file, *, asr_artifact=True):
+            """烧录前统一门控。
+
+            ``subtitle_quality_state`` 描述的是**ASR 产物**的来源可靠度，
+            因此只看 ASR 生成的字幕；已有外部字幕（如平台自带 SRT）不受它约束，
+            否则一次历史 ASR 失败会永久阻断正常字幕的烧录。
+            ``subtitle_qc_failed`` 始终生效 —— 它针对的是具体字幕文件的质检结论。
+
+            被拒时记录**首个**原因，供外层写入精确的 ``subtitle_warning_message``。
+            """
+            nonlocal block_reason
+            state = embed_quality_state if asr_artifact else 'ok'
+            allowed = _subtitle_embed_allowed(
+                self.config,
+                state,
+                qc_failed,
+                qc_cleared=qc_cleared,
+                qc_reason=qc_reason,
+                task_logger=task_logger,
+            )
+            if not allowed and block_reason is None:
+                reasons = _subtitle_block_reasons(
+                    self.config, state, qc_failed, qc_cleared=qc_cleared, qc_reason=qc_reason
+                )
+                if reasons:
+                    block_reason = reasons[0]
+            return allowed
+
+        def _ensure_asr_qc(subtitle_file):
+            """确保 ASR 产物在烧录前通过质检。
+
+            此前质检只在「本次 ASR 现场生成」的分支里执行；已有 ``asr_*.srt``
+            被复用时直接烧录，完全绕过质检 —— 这是「字幕质量差却照样烧录」的
+            另一条真实路径。此处按文件来源补齐：ASR 产物必须过质检，
+            外部字幕（平台自带/人工提供）保持原行为，不额外增加 AI 调用。
+            """
+            nonlocal qc_cleared, qc_failed, block_reason
+            if qc_cleared:
+                return True
+            allowed, cleared, reason = self._ensure_asr_subtitle_qc(
+                task_id, subtitle_file, task_logger, embed_quality_state
+            )
+            if cleared:
+                qc_cleared = True
+                qc_failed = False
+            if not allowed and block_reason is None:
+                block_reason = reason or 'subtitle_qc_rejected'
+            return allowed
+
+        def _quarantine_if_asr_artifact(subtitle_file):
+            """被门控拦截的 ASR 产物移出扫描范围（外部字幕保持原地不动）。
+
+            判定已下沉到 ``_quarantine_rejected_subtitle`` 内部，这里保留一层
+            显式意图声明，并让「不满足条件直接跳过」在调用点可读。
+            """
+            if _is_asr_subtitle_artifact(task_id, subtitle_file):
+                self._quarantine_rejected_subtitle(subtitle_file, task_logger)
+
+        def _block_warning(fallback='asr_failed_block_embed'):
+            """保留首个拦截归因，不被外层兜底文案覆盖。"""
+            return _block_reason_to_warning(block_reason) if block_reason else fallback
 
         if translation_enabled:
             task_logger.info("开始字幕翻译")
@@ -3035,6 +3667,9 @@ class TaskProcessor:
         try:
             task_upload_target = _get_task_upload_target(task)
             asr_generated = False
+            # 显式初始化：读取 ASR 质量结局的日志路径引用它，避免「未启用 ASR
+            # 且已有外部字幕」时出现未绑定变量。
+            recognizer = None
             # 查找字幕文件（大小写无关）
             task_dir = os.path.join(DOWNLOADS_DIR, task_id)
             subtitle_files = []
@@ -3083,7 +3718,21 @@ class TaskProcessor:
                                 asr_ext = '.srt'
                                 asr_subtitle_path = os.path.join(task_dir, f"asr_{task_id}{asr_ext}")
                                 out_path = None
-                                update_task(task_id, asr_warning_message=None)
+                                # 新一轮 ASR 前复位上一轮的质检/质量结局标记，
+                                # 否则旧标记会让任务永久跳过字幕生成。
+                                update_task(
+                                    task_id,
+                                    asr_warning_message=None,
+                                    subtitle_qc_failed=0,
+                                    subtitle_qc_reason=None,
+                                    subtitle_qc_score=None,
+                                    subtitle_qc_checked_at=None,
+                                    subtitle_warning_message=None,
+                                    subtitle_quality_state=None,
+                                )
+                                qc_failed = False
+                                qc_cleared = False
+                                embed_quality_state = 'ok'
                                 out_path = recognizer.transcribe_video_to_subtitles(video_path, asr_subtitle_path)
                                 # 恢复到字幕翻译状态
                                 update_task(task_id, status=prev_status)
@@ -3098,15 +3747,23 @@ class TaskProcessor:
                         if out_path and os.path.exists(out_path):
                             subtitle_files = [out_path]
                             asr_generated = True
+                            embed_quality_state = (
+                                str(getattr(recognizer, 'last_quality_state', '') or 'ok').strip().lower() or 'ok'
+                            )
                             task_logger.info(f"语音识别生成字幕成功: {os.path.basename(out_path)}")
                             update_task(
                                 task_id,
                                 asr_warning_message=(getattr(recognizer, 'last_warning_message', '') or None),
+                                subtitle_quality_state=embed_quality_state,
                             )
                         else:
                             update_task(
                                 task_id,
                                 asr_warning_message=(getattr(recognizer, 'last_warning_message', '') or None),
+                                subtitle_quality_state=(
+                                    str(getattr(recognizer, 'last_quality_state', '') or 'failed').strip().lower()
+                                    or 'failed'
+                                ),
                             )
                             if getattr(recognizer, 'last_error_message', ''):
                                 _t = get_task(task_id)
@@ -3125,27 +3782,83 @@ class TaskProcessor:
                     task_logger.info("未启用语音识别，跳过字幕流程")
                     return True
 
-            # 仅对“转录/ASR生成”的字幕执行质检：通过才继续翻译/烧录；失败则跳过字幕相关后续
+            # ASR/VAD 质量结局与质检门控：
+            # failed  → 直接拒绝烧录（来源不可信）；
+            # degraded→ 必须通过严格质检（含时间轴维度）才允许烧录；
+            # ok      → 走常规质检。
             if asr_generated:
                 asr_subtitle_path = subtitle_files[0] if subtitle_files else None
-                if asr_subtitle_path and os.path.exists(asr_subtitle_path):
-                    if not self._run_subtitle_qc(task_id, asr_subtitle_path, task_logger):
-                        task_logger.warning("转录字幕质检未通过：跳过字幕翻译/烧录，保留字幕文件并继续上传原视频")
-                        detected_lang = self._detect_subtitle_language(asr_subtitle_path)
+                detected_lang = self._detect_subtitle_language(asr_subtitle_path) if asr_subtitle_path else None
+
+                if embed_quality_state == 'failed':
+                    block_embed = _as_bool(self.config.get('ASR_FAILURE_BLOCKS_EMBED', True))
+                    log_fn = task_logger.error if block_embed else task_logger.warning
+                    log_fn(
+                        "ASR/VAD 质量结局为 failed（%s），%s：继续上传%s",
+                        '/'.join(str(item) for item in (getattr(recognizer, 'last_degraded_reasons', []) or []))
+                        or 'unknown',
+                        '拒绝烧录字幕' if block_embed else '按 ASR_FAILURE_BLOCKS_EMBED=False 放行烧录',
+                        '原视频' if block_embed else '本次产物',
+                    )
+                    if block_embed:
+                        self._quarantine_rejected_subtitle(asr_subtitle_path, task_logger)
                         update_task(
                             task_id,
-                            subtitle_path_original=asr_subtitle_path,
-                            subtitle_path_translated=None,
-                            subtitle_language_detected=detected_lang
+                            subtitle_language_detected=detected_lang,
+                            subtitle_warning_message='asr_failed_block_embed',
+                            upload_progress=None,
                         )
                         return True
+                    # 逃生口：DB 中仍保留 failed 结局供展示，但本轮 ASR 来源
+                    # 结局不再拦烧录（这就是 ASR_FAILURE_BLOCKS_EMBED=False 的
+                    # 旧行为语义）。注意这里**不改写** embed_quality_state：
+                    # 质检的严格度与归因仍需要真实的结局，放行交由
+                    # ``_subtitle_embed_allowed`` 内部的 asr_blocks 决定。
+                    escape_hatch_active = True
+
+                if asr_subtitle_path and os.path.exists(asr_subtitle_path):
+                    strict_qc = embed_quality_state == 'degraded'
+                    qc_result = self._run_subtitle_qc(
+                        task_id, asr_subtitle_path, task_logger, strict=strict_qc
+                    )
+                    if qc_result is SUBTITLE_QC_DISABLED:
+                        # 用户主动关闭质检：没有任何质检结论可依赖，按配置放行，
+                        # 同时清掉内存中的历史 qc_failed —— 否则「关掉质检」会比
+                        # 开着更严格。``qc_cleared`` 在此表示「本轮质检门控已裁决
+                        # 完毕」，不等于「质检结论为通过」；degraded 的严格质检
+                        # 要求同样随质检开关关闭（见 ``_subtitle_block_reasons``）。
+                        task_logger.info("字幕质检已关闭，跳过本次烧录前质检裁决")
+                        qc_cleared = True
+                        qc_failed = False
+                    else:
+                        # 逃生口（ASR_FAILURE_BLOCKS_EMBED=False）生效时，「质检没跑成」
+                        # 也不应阻断烧录，但明确的质检失败结论（False）不受它影响。
+                        # 判定统一由 ``_qc_result_allows_embed`` 给出，避免各调用点漂移。
+                        if not _qc_result_allows_embed(qc_result, self.config):
+                            reason_text = 'qc_unavailable' if qc_result is None else 'subtitle_qc_rejected'
+                            task_logger.warning(
+                                "转录字幕质检未通过（%s, strict=%s, escape_hatch=%s）：跳过字幕翻译/烧录，"
+                                "保留字幕文件并继续上传原视频",
+                                reason_text,
+                                strict_qc,
+                                escape_hatch_active,
+                            )
+                            self._quarantine_rejected_subtitle(asr_subtitle_path, task_logger)
+                            update_task(
+                                task_id,
+                                subtitle_language_detected=detected_lang,
+                                subtitle_warning_message=reason_text,
+                                upload_progress=None,
+                            )
+                            return True
+                        qc_cleared = True
+                        qc_failed = False
             
             # 优化选择策略：若有中文字幕则直接烧录；否则优先选英文字幕进行翻译
             detected_list = []
             for f in subtitle_files:
                 lang = self._detect_subtitle_language(f)
                 detected_list.append((f, lang))
-            
             zh_candidates = [f for f, lang in detected_list if str(lang).lower().startswith('zh')]
             en_candidates = [f for f, lang in detected_list if str(lang).lower().startswith('en')]
             
@@ -3155,7 +3868,7 @@ class TaskProcessor:
                 subtitle_lang = 'zh'
                 task_logger.info(f"检测到中文字幕，直接烧录，无需翻译: {os.path.basename(subtitle_file)}")
 
-                if should_embed_subtitle:
+                if should_embed_subtitle and _embed_guard(subtitle_file, asr_artifact=asr_generated) and _ensure_asr_qc(subtitle_file):
                     embedded_video_path = self._embed_subtitle_in_video(
                         task_id, task['video_path_local'], subtitle_file, task_logger
                     )
@@ -3180,6 +3893,17 @@ class TaskProcessor:
                             subtitle_warning_message='subtitle_embed_failed',
                         )
                         return False
+                elif should_embed_subtitle:
+                    task_logger.warning("中文字幕被烧录门控拦截，保留原视频并继续上传")
+                    _quarantine_if_asr_artifact(subtitle_file)
+                    update_task(
+                        task_id,
+                        subtitle_path_original=subtitle_file,
+                        subtitle_path_translated=None,
+                        subtitle_language_detected=subtitle_lang,
+                        subtitle_warning_message=_block_warning(),
+                    )
+                    return True
                 else:
                     # 不嵌入字幕，只保存信息
                     update_task(
@@ -3197,7 +3921,7 @@ class TaskProcessor:
                 subtitle_lang = self._detect_subtitle_language(subtitle_file)
                 task_logger.info(f"字幕翻译未启用，直接使用原字幕进行烧录: {os.path.basename(subtitle_file)}")
 
-                if should_embed_subtitle:
+                if should_embed_subtitle and _embed_guard(subtitle_file, asr_artifact=asr_generated) and _ensure_asr_qc(subtitle_file):
                     embedded_video_path = self._embed_subtitle_in_video(
                         task_id, task['video_path_local'], subtitle_file, task_logger
                     )
@@ -3222,6 +3946,17 @@ class TaskProcessor:
                         subtitle_warning_message='subtitle_embed_failed',
                     )
                     return False
+                elif should_embed_subtitle:
+                    task_logger.warning("原字幕被烧录门控拦截，保留原视频并继续上传")
+                    _quarantine_if_asr_artifact(subtitle_file)
+                    update_task(
+                        task_id,
+                        subtitle_path_original=subtitle_file,
+                        subtitle_path_translated=None,
+                        subtitle_language_detected=subtitle_lang,
+                        subtitle_warning_message=_block_warning(),
+                    )
+                    return True
 
                 update_task(
                     task_id,
@@ -3286,7 +4021,14 @@ class TaskProcessor:
                 update_task(task_id, upload_progress=None, silent=True)
                 
                 # 如果配置了将字幕嵌入视频
-                if should_embed_subtitle:
+                # 双闸门：门控看译文产物，质检看**源**字幕 —— 译文由源字幕翻译
+                # 而来，源头不合格就没有烧录价值；此前翻译分支只有单闸门，
+                # 复用已有 asr_*.srt 时会整条绕过质检。
+                if (
+                    should_embed_subtitle
+                    and _embed_guard(translated_subtitle_path, asr_artifact=asr_generated)
+                    and _ensure_asr_qc(subtitle_file)
+                ):
                     embedded_video_path = self._embed_subtitle_in_video(
                         task_id, task['video_path_local'], 
                         translated_subtitle_path, task_logger
@@ -3310,6 +4052,18 @@ class TaskProcessor:
                             subtitle_language_detected=subtitle_lang,
                             subtitle_warning_message='subtitle_embed_failed',
                         )
+                elif should_embed_subtitle:
+                    task_logger.warning("翻译字幕被烧录门控拦截，保留原视频和字幕文件")
+                    # 拦截的若是 ASR 产物，必须移出扫描范围，否则下轮重跑会复用
+                    # 这条不合格字幕、永远拿不到新字幕。
+                    _quarantine_if_asr_artifact(subtitle_file)
+                    update_task(
+                        task_id,
+                        subtitle_path_original=subtitle_file,
+                        subtitle_path_translated=translated_subtitle_path,
+                        subtitle_language_detected=subtitle_lang,
+                        subtitle_warning_message=_block_warning(),
+                    )
                 else:
                     # 不嵌入字幕，只保存字幕文件信息
                     update_task(
@@ -3347,20 +4101,221 @@ class TaskProcessor:
             )
             return False
 
-    def _run_subtitle_qc(self, task_id: str, srt_path: str, task_logger) -> bool:
-        """对 ASR 生成字幕执行预检，每次都重新计算结果。"""
+    def _ensure_asr_subtitle_qc(self, task_id, subtitle_file, task_logger, quality_state, *, force_asr=None):
+        """ASR 产物烧录前的质检闸门，返回 ``(allowed, qc_cleared, reason)``。
+
+        非 ASR 产物（平台自带 / 人工提供字幕）直接放行且不标记 ``qc_cleared``
+        —— 它们不是幻觉与时间轴错位的高风险来源，也不该被 ASR 的历史标记误拦。
+        判定默认只看文件名（见 ``_is_asr_subtitle_artifact``）；``force_asr``
+        用于「译文的来源是 ASR 字幕」这类**名字上继承不到**的情形：译文写入
+        ``translated_*.srt``，不匹配 ``asr_*`` 前缀，若不显式继承来源就会被判为
+        非 ASR 产物而**永远放行**（注释声称「至少让闸门有机会拒绝」，实际恒真）。
+        ``quality_state`` 仅用于决定质检的**严格度**，不参与「是否质检」的判定。
+
+        ``reason`` 只在与 ``allowed=False`` 搭配时有意义，供调用方在
+        ``subtitle_warning_message`` 中保留**首个**拦截归因（此前外层分支会
+        用 ``asr_failed_block_embed`` 覆盖掉这里更精确的原因）。
+        """
+        is_asr_artifact = _is_asr_subtitle_artifact(task_id, subtitle_file)
+        if force_asr is not None:
+            is_asr_artifact = bool(force_asr)
+        if not is_asr_artifact:
+            return True, False, ''
+        qc_result = self._run_subtitle_qc(
+            task_id,
+            subtitle_file,
+            task_logger,
+            strict=(str(quality_state or '').strip().lower() == 'degraded'),
+        )
+        if qc_result is True:
+            return True, True, ''
+        if qc_result is SUBTITLE_QC_DISABLED:
+            # 用户主动关闭质检：放行，但不标记 qc_cleared（不该借机改写历史
+            # 质检结论，也不该让门控以为「本次已通过质检」）。
+            task_logger.info("字幕质检已被配置关闭，ASR 字幕按用户配置放行烧录")
+            return True, False, ''
+        if _qc_result_allows_embed(qc_result, self.config):
+            # 逃生口对「质检没跑成」同样生效。本方法被翻译分支与上传前阶段复用，
+            # 而 ``_translate_subtitle`` 内那份 ``escape_hatch_active`` 是函数级
+            # 局部变量、覆盖不到这里；若不在本方法内读同一个配置键，同一份
+            # asr_*.srt 会因为走哪条分支而得到相反结论（实测两条路径相反）。
+            # 明确的质检失败结论（False）仍不受逃生口影响。
+            task_logger.info(
+                "ASR_FAILURE_BLOCKS_EMBED=False：质检不可用不阻断烧录，按配置放行"
+            )
+            return True, False, ''
+        reason_text = 'qc_unavailable' if qc_result is None else 'subtitle_qc_rejected'
+        task_logger.warning(
+            "ASR 字幕质检未通过（%s）：跳过烧录，保留字幕文件并继续上传原视频",
+            reason_text,
+        )
+        # 被拒对象是 ASR 来源的字幕（含 force_asr 继承来的译文），必须移出复用范围：
+        # 留在 task_dir 里会让下一轮扫描直接复用它，用户重跑永远拿不到新字幕。
+        self._quarantine_rejected_subtitle(
+            subtitle_file, task_logger, force=bool(force_asr)
+        )
+        update_task(task_id, subtitle_warning_message=reason_text, upload_progress=None)
+        return False, False, reason_text
+
+    def _quarantine_rejected_subtitle(self, subtitle_path, task_logger=None, *, force=False) -> str:
+        """把被质检/质量门控拒绝的 ASR 字幕移出扫描范围。
+
+        为什么必须移动：被拒绝的字幕文件留在 task_dir 里会让下一轮
+        ``_translate_subtitle`` 的 ``os.listdir`` 扫描命中它，从而**跳过 ASR
+        重新生成**、直接复用这条已被判定不合格的字幕 —— 用户重跑任务永远
+        拿不到新字幕。改名为 ``.rejected.txt`` 后内容仍保留供人工检查，但不再
+        匹配 ``.srt/.vtt`` 过滤条件，因此既不会被复用也不会被上传。
+
+        **默认只处理 ASR 产物**：判据在方法内部（只看文件名），而不是依赖每个调用点
+        自己先判定。此前防护只加在 ``_quarantine_if_asr_artifact`` 这层包装上，
+        而 ``_ensure_asr_subtitle_qc`` 内部那条路径直接调用本方法，导致平台自带
+        字幕 ``video.zh.srt`` 在任务级 ``degraded`` 时被改名成
+        ``video.zh.rejected.txt`` —— 破坏用户既有产物，且改名后
+        ``subtitle_path_original`` 仍指向已不存在的路径。
+
+        ``force=True`` 仅供「译文由 ASR 源字幕翻译而来」这一处使用：文件名
+        （``translated_*.srt``）继承不到 ``asr_`` 前缀，来源判定由调用方给出。
+        """
+        if not force and not _is_asr_subtitle_artifact('', subtitle_path):
+            return ''
         try:
-            enabled_raw = self.config.get('SUBTITLE_QC_ENABLED', False)
-            enabled = enabled_raw if isinstance(enabled_raw, bool) else str(enabled_raw).strip().lower() in ['true', '1', 'on']
-            if not enabled:
-                return True
+            source = str(subtitle_path or '').strip()
+            if not source or not os.path.exists(source):
+                return ''
+            target = f"{os.path.splitext(source)[0]}.rejected.txt"
+            index = 1
+            while os.path.exists(target):
+                target = f"{os.path.splitext(source)[0]}.rejected.{index}.txt"
+                index += 1
+            os.replace(source, target)
+            if task_logger is not None:
+                task_logger.info(
+                    "已被拒绝的 ASR 字幕已移出复用范围（保留供人工检查）：%s",
+                    os.path.basename(target),
+                )
+            return target
+        except Exception as exc:
+            if task_logger is not None:
+                try:
+                    task_logger.warning(f"移动被拒绝的 ASR 字幕失败（不影响上传）: {exc}")
+                except Exception:
+                    pass
+            return ''
 
-            if not srt_path or not os.path.exists(srt_path):
-                return True
+    def _mark_subtitle_qc_unavailable(self, task_id, task_logger=None, detail='', blocks=None):
+        """把「质检没跑成」显式落库，返回落库成功与否。
 
+        为什么必须落库：``_run_subtitle_qc`` 返回 ``None``（字幕文件缺失 /
+        质检执行异常）时此前不写任何字段，``subtitle_qc_failed`` 仍停留在 0。
+        后果是一条跨阶段失效链：本阶段拒绝烧录并隔离了源字幕、只落了
+        ``subtitle_warning_message='qc_unavailable'``；下一阶段（上传前
+        ``_prepare_subtitle_for_upload``）重新读取门控状态时拿到的是
+        ``('ok', 0)`` → 放行 → 命中「既有带字幕视频可复用」直接 return。
+        而源字幕已被隔离，``_get_embedded_video_candidate`` 的新鲜度检查
+        看不到它，就把**上一轮烧录的旧成片**判为新鲜并复用 —— 用户界面显示
+        「质检未通过、已跳过烧录」，上传的成片却带着那条被拒字幕。
+
+        落一个显式不可用标记后，``_is_subtitle_stage_rejected`` 与
+        ``_subtitle_block_reasons`` 都能看到它，门控在后续阶段保持一致结论
+        （checkpoint 侧同样按门控同口径裁决，见 ``_is_subtitle_stage_rejected``）。
+
+        ``blocks`` 表示本次「质检不可用」是否按门控拦截烧录（默认取逃生口
+        ``ASR_FAILURE_BLOCKS_EMBED``）。逃生口打开时它**不**拦截，此时不得落
+        ``subtitle_qc_failed=1`` —— 否则同一状态在不同阶段得到相反结论：
+        ``_ensure_asr_subtitle_qc`` 按逃生口放行，而上传前阶段读到库里的
+        ``qc_failed=1`` 又把烧录拦下、并把字幕阶段永久判为「未完成」，
+        用户显式配置的宽松策略失效且每轮重跑都重做 ASR。
+
+        落库的 ``subtitle_qc_reason='qc_unavailable'`` 是门控识别「没跑成」的依据
+        （见 ``_subtitle_block_reasons``），因此逃生口打开时**已存在明确失败结论**
+        的记录必须保留原来的原因：把无法归因的历史失败改写成 ``qc_unavailable``
+        会让门控在逃生口下把它当成「没跑成」放过，等于洗白历史失败。
+        """
+        if blocks is None:
+            blocks = _as_bool(self.config.get('ASR_FAILURE_BLOCKS_EMBED', True))
+        try:
+            fields = {
+                'subtitle_qc_reason': 'qc_unavailable',
+                'subtitle_qc_checked_at': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+                'upload_progress': None,
+            }
+            if blocks:
+                fields['subtitle_qc_failed'] = 1
+            else:
+                # 只更新「没跑成」这一事实，保留既有结论：逃生口只放宽
+                # 「质检没跑成」，不得顺手把历史上的明确质检失败结论洗白。
+                current = get_task(task_id) or {}
+                prior_failed = current.get('subtitle_qc_failed') == 1
+                fields['subtitle_qc_failed'] = 1 if prior_failed else 0
+                if prior_failed:
+                    # 原因保持原样（可能为空）：门控据此继续拦截，不会把它
+                    # 误当成「没跑成」。
+                    fields.pop('subtitle_qc_reason', None)
+            update_task(task_id, **fields)
+            return True
+        except Exception as exc:
+            if task_logger is not None:
+                try:
+                    task_logger.warning(f"写入质检不可用标记失败（不影响本轮拦截决策）: {exc}")
+                except Exception:
+                    pass
+            return False
+
+    def _persist_qc_unavailable(self, task_id, task_logger=None, detail=''):
+        """落库「质检没跑成」标记，并**消费**落库结果。
+
+        ``_mark_subtitle_qc_unavailable`` 的返回值此前被两个调用点直接丢弃：
+        写入失败时它只记一条 warning，于是「结论不落库」的失效链（后续阶段
+        重新读库拿到 ``qc_failed=0`` 而放行复用旧成片）会在 DB 写失败这一情形下
+        原样重现。这里显式消费返回值并留下可排查的告警，不再静默降级。
+        """
+        persisted = self._mark_subtitle_qc_unavailable(task_id, task_logger, detail=detail)
+        if not persisted and task_logger is not None:
+            try:
+                task_logger.warning(
+                    "质检不可用标记未能落库（detail=%s）：后续阶段可能看不到本次"
+                    "拦截结论，若复用既有成片请人工确认其字幕是否合格",
+                    detail or 'n/a',
+                )
+            except Exception:
+                pass
+        return persisted
+
+    def _run_subtitle_qc(self, task_id: str, srt_path: str, task_logger, strict: bool = False):
+        """对 ASR 生成字幕执行预检，每次都重新计算结果。
+
+        返回三态：``True`` 通过、``False`` 未通过、``SUBTITLE_QC_DISABLED``
+        用户主动关闭质检、``None`` 质检启用但不可用（文件缺失 / 执行异常）。
+        调用方必须区分「通过」与「没跑成」—— 此前两种情况都返回 ``True``，
+        导致质检形同虚设；而「主动关闭」与「没跑成」混用又会造成关闭质检
+        反而更严格的反向回归。
+        两条「不可用」分支都会落库显式标记（见 ``_mark_subtitle_qc_unavailable``），
+        避免拦截结论不持久化导致后续阶段复用旧成片。
+        ``strict=True`` 时对 ASR 来源退化的字幕启用更严格判定。
+        """
+        enabled_raw = self.config.get('SUBTITLE_QC_ENABLED', True)
+        enabled = _as_bool(enabled_raw)
+        if not enabled:
+            task_logger.info("字幕质检未启用，按配置跳过质检并放行烧录")
+            return SUBTITLE_QC_DISABLED
+
+        if not srt_path or not os.path.exists(srt_path):
+            try:
+                task_logger.warning(f"字幕质检不可用：字幕文件缺失 {srt_path}")
+            except Exception:
+                pass
+            self._persist_qc_unavailable(task_id, task_logger, detail='missing_file')
+            return None
+
+        try:
             from modules.subtitle_qc import run_subtitle_qc
 
-            result = run_subtitle_qc(srt_path, self.config)
+            result = run_subtitle_qc(
+                srt_path,
+                self.config,
+                total_duration_s=self._resolve_qc_total_duration(task_id, task_logger),
+                strict=bool(strict),
+            )
             checked_at = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
             update_task(
                 task_id,
@@ -3373,7 +4328,7 @@ class TaskProcessor:
             if result.passed:
                 raw_ai = result.raw_ai if isinstance(result.raw_ai, dict) else {}
                 task_logger.info(
-                    "字幕质检通过: decision=%s, reason=%s, final_score=%.3f, rule_score=%.3f, ai_score=%s, ai_mode=%s, ai_override=%s, sample_items=%s, sample_chars=%s",
+                    "字幕质检通过: decision=%s, reason=%s, final_score=%.3f, rule_score=%.3f, ai_score=%s, ai_mode=%s, ai_override=%s, sample_items=%s, sample_chars=%s, timeline=%s",
                     result.decision or 'unknown',
                     result.reason,
                     float(result.score),
@@ -3383,12 +4338,13 @@ class TaskProcessor:
                     bool(raw_ai.get('ai_override')),
                     result.sample_items,
                     result.sample_chars,
+                    raw_ai.get('timeline_metrics') or 'n/a',
                 )
                 return True
 
             raw_ai = result.raw_ai if isinstance(result.raw_ai, dict) else {}
             task_logger.warning(
-                "字幕质检失败: decision=%s, reason=%s, final_score=%.3f, rule_score=%.3f, ai_score=%s, ai_mode=%s, ai_override=%s, sample_items=%s, sample_chars=%s",
+                "字幕质检失败: decision=%s, reason=%s, final_score=%.3f, rule_score=%.3f, ai_score=%s, ai_mode=%s, ai_override=%s, sample_items=%s, sample_chars=%s, timeline=%s",
                 result.decision or 'unknown',
                 result.reason,
                 float(result.score),
@@ -3398,15 +4354,31 @@ class TaskProcessor:
                 bool(raw_ai.get('ai_override')),
                 result.sample_items,
                 result.sample_chars,
+                raw_ai.get('timeline_metrics') or 'n/a',
             )
             return False
         except Exception as e:
-            # QC 失败不应阻断主流程，默认放行
+            # 质检执行异常不再默认放行：返回 None 表示「不可用」，由调用方拒绝烧录。
             try:
-                task_logger.warning(f"字幕质检执行异常，已默认放行（不影响上传）: {e}")
+                task_logger.warning(f"字幕质检执行异常，判定为质检不可用，将不烧录字幕: {e}")
             except Exception:
                 pass
-            return True
+            self._persist_qc_unavailable(task_id, task_logger, detail=f'exception: {e}')
+            return None
+
+    def _resolve_qc_total_duration(self, task_id: str, task_logger=None):
+        """取视频总时长用于质检的时间轴维度；取不到时返回 None（跳过该维度）。"""
+        try:
+            task = get_task(task_id)
+            video_path = str(task.get('video_path_local') or '') if task else ''
+            if not video_path or not os.path.exists(video_path):
+                return None
+            # _get_video_duration 要求有效 logger（内部直接调用 .info/.warning）。
+            duration = self._get_video_duration(video_path, task_logger or logger)
+            duration_value = float(duration or 0.0)
+            return duration_value if duration_value > 0 else None
+        except Exception:
+            return None
 
     def _mark_subtitle_issue(self, task_id: str, reason: str, score=None):
         """将字幕异常写入任务表，复用前端现有“字幕异常”展示。"""
@@ -3434,6 +4406,14 @@ class TaskProcessor:
             return "auto"
     
     _KNOWN_HW_ENCODER_ERROR_PATTERNS = (
+        # 软件编码器：libx265 不一定被编进用户的 FFmpeg（自备构建常见
+        # --disable-libx265）。登记它是为了让这条错误被识别为「已知编码器错误」
+        # （日志归因、hw_error_detected 的判定都读它）。
+        # 注意：libx265 缺失时的实际降级能力**不**依赖这条模式 —— CPU 路径的
+        # 降级级由 `_resolve_embed_retry_stages` 在 encoder == 'cpu' 时无条件返回，
+        # 把它从这里删掉，`cpu`/`x265` 的降级链完全不变（有测试锁定这一点）。
+        'Unknown encoder "libx265"',
+        "Unknown encoder 'libx265'",
         # NVENC (NVIDIA)
         'Unknown encoder "h264_nvenc"',
         'Unknown encoder "hevc_nvenc"',
@@ -3500,6 +4480,28 @@ class TaskProcessor:
         "failed to load library 'libX11.so.6'",
         'cannot open shared object file',
         'Assertion in generated code',
+        # 编码器不接受某个选项：多见于老版本 FFmpeg 或老驱动不支持
+        # 新引入的质量增强参数（AQ / 前瞻 / 多遍 / blbrc 等）。
+        # 命中后走「关闭质量增强 → CPU」的分级降级，而不是直接掉到 CPU。
+        'Unrecognized option',
+        'Option not found',
+        'Error setting option',
+        'Error applying encoder options',
+        'Error parsing options',
+        'Invalid option',
+    )
+
+    # 「参数类」错误的子集：只有关闭质量增强才可能治好。
+    # 其余已知硬件错误属于设备/驱动类（设备被占用、驱动崩溃、显存不足、
+    # 编码器不存在等），关闭增强不会改变任何东西 —— 必须先按同一硬编器重跑
+    # 一遍整部视频再轮到 CPU，纯属白跑（长视频代价极高）。
+    _HW_OPTION_ERROR_PATTERNS = (
+        'Unrecognized option',
+        'Option not found',
+        'Error setting option',
+        'Error applying encoder options',
+        'Error parsing options',
+        'Invalid option',
     )
 
     _HW_PROBE_DEFAULT_SIZE = '640x480'
@@ -3511,6 +4513,16 @@ class TaskProcessor:
     )
     _ASS_PLAY_RES_X = 1920
     _ASS_PLAY_RES_Y = 1080
+    #: force_style 比生成 ASS 文档多需要的键：生成路径把这些值写进 [V4+ Styles]
+    #: 的 Style 行，而 ASS/SSA 输入路径必须靠 force_style 逐键覆盖源样式。
+    _FORCE_STYLE_APPEARANCE_KEYS = (
+        'PrimaryColour',
+        'OutlineColour',
+        'BackColour',
+        'BorderStyle',
+        'Bold',
+    )
+
     _ASS_STYLE_BASE = {
         'FontSize': 56.0,
         'Outline': 2.0,
@@ -3860,43 +4872,63 @@ class TaskProcessor:
 
     @classmethod
     def _build_audio_transcode_params(cls, audio_info):
-        """统一音频转码参数，AAC 优先直拷，其他编码按源码率上限转 AAC。"""
-        info = audio_info if isinstance(audio_info, dict) else {}
-        codec_name = str(info.get('codec_name') or '').strip().lower()
-        if codec_name == 'aac':
-            return ['-c:a', 'copy']
+        """统一音频转码参数，AAC 优先直拷，其他编码按源码率上限转 AAC。
 
-        aparams = ['-c:a', 'aac', '-b:a', cls._select_audio_target_bitrate(info.get('bit_rate'))]
-        channels = cls._coerce_int(info.get('channels'))
-        if channels == 1:
-            aparams += ['-ac', '1']
-        else:
-            aparams += ['-ac', '2']
-
-        input_sample_rate = cls._coerce_int(info.get('sample_rate'))
-        if input_sample_rate:
-            try:
-                aparams += ['-ar', str(int(input_sample_rate))]
-            except Exception:
-                pass
-        return aparams
+        实现统一收敛到 video_encoder_params.build_audio_params，保留本方法作为
+        类内兼容入口（既有测试与调用方签名不变）。
+        """
+        return build_audio_params(audio_info)
 
     @staticmethod
-    def _estimate_embed_timeout(video_duration):
-        """根据视频时长估算 FFmpeg 超时时间（秒）。"""
+    def _estimate_embed_timeout(video_duration, cpu_codec=None):
+        """根据视频时长估算 FFmpeg 超时时间（秒）。
+
+        x264 路径的估算与历史完全一致（时长 * 3，超过 30 分钟则 * 2，下限 1800，
+        上限 10800）。x265 路径按 EMBED_TIMEOUT_X265_FACTOR 放大估算与上限：
+        libx265 实测比同 preset 的 libx264 慢约 5 倍，沿用 x264 的预算会让长视频
+        在编码中途被强杀；而且首轮就把 overall_deadline 用完时，后续降级阶段会被
+        「预算已耗尽」直接跳过 —— 连 x265 -> x264 那一级都轮不到。
+
+        **下限同为 5 倍**（这是有意为之）：10 分钟素材的 x265 预算是 9000s 而不是
+        1800s。取向保守 —— 宁可让卡住的 ffmpeg 多等，也不要在编码中途杀掉一个本来
+        能跑完的任务。
+
+        ``cpu_codec`` 只描述**这个阶段实际使用的**软编码器：硬编回退到 CPU 时，
+        调用点必须先按 CPU 阶段的编码器再算一次（见 _embed_subtitle_in_video 的
+        _stage_budget），否则 x265 阶段会拿到 x264 的预算。
+        """
         if video_duration:
-            estimated_time = video_duration * 3 if video_duration < 1800 else video_duration * 2
-            return int(max(1800, min(estimated_time, 10800)))
-        return 3600
+            rate = 3 if video_duration < 1800 else 2
+            estimated_time = video_duration * rate
+        else:
+            estimated_time = 3600
+
+        if normalize_cpu_codec(cpu_codec) == 'x265':
+            estimated_time *= EMBED_TIMEOUT_X265_FACTOR
+            ceiling = EMBED_TIMEOUT_MAX_SECONDS_X265
+        else:
+            ceiling = EMBED_TIMEOUT_MAX_SECONDS
+
+        return int(max(EMBED_TIMEOUT_MIN_SECONDS, min(estimated_time, ceiling)))
 
     @staticmethod
-    def _build_embed_ffmpeg_cmd(ffmpeg_bin, input_video, vf_filter, vparams, aparams, output_video):
+    def _build_embed_ffmpeg_cmd(
+        ffmpeg_bin,
+        input_video,
+        vf_filter,
+        vparams,
+        aparams,
+        output_video,
+        color_params=None,
+    ):
         """构建统一的 FFmpeg 转码命令。"""
         return [
             ffmpeg_bin, '-y',
             '-i', input_video,
             '-vf', vf_filter,
             *vparams,
+            # 色彩元数据必须显式写出，否则播放器会按默认色域解释导致偏色
+            *(color_params or []),
             *aparams,
             '-movflags', '+faststart',
             '-progress', 'pipe:1',
@@ -3910,6 +4942,129 @@ class TaskProcessor:
             return False
         error_lower = error_output.lower()
         return any(err.lower() in error_lower for err in cls._KNOWN_HW_ENCODER_ERROR_PATTERNS)
+
+    @classmethod
+    def _is_hw_option_error(cls, error_output):
+        """判断失败是否属于「编码器不接受某个选项」这一类。
+
+        这一类才值得先关掉质量增强、用同一硬编器重试；设备/驱动类错误关掉增强
+        没有任何作用，应先走 CPU（见 ``_resolve_embed_retry_stages``）。
+        """
+        if not error_output:
+            return False
+        error_lower = error_output.lower()
+        return any(err.lower() in error_lower for err in cls._HW_OPTION_ERROR_PATTERNS)
+
+    @staticmethod
+    def _resolve_embed_retry_stages(actual_encoder, hw_quality_boost, hw_error_detected,
+                                    hw_option_error=None, cpu_codec=None):
+        """决定字幕烧录失败后的降级阶段顺序。
+
+        硬件编码器失败时先尝试「关闭质量增强后用同一编码器重试」，保住硬件加速；
+        只有在仍失败时才退回 CPU。若当前已经是 CPU 编码，重跑同样的命令必然
+        同样失败（失败原因在滤镜或输入而不在编码器），因此不再重试 —— 这能避免
+        为一个失败的长视频白跑一遍完整转码。
+
+        ``hw_quality_boost``（是否开了质量增强）与 ``hw_option_error``（失败是否
+        属于「编码器不接受某个选项」）共同决定是否需要 ``hw_no_boost`` 这一级：
+
+        - 没开增强 → 没有可关的东西，直接 CPU；
+        - 开了增强，但错误是设备/驱动类（设备被占用、驱动崩溃、显存不足、
+          编码器不存在）→ 关掉增强也治不好，直接 CPU，避免按同一硬编器把整部
+          视频白跑一遍；
+        - 开了增强且错误是参数类，或错误文本完全未知 → 先关增强用同一硬编器
+          重试，保留硬件加速。
+
+        ``hw_option_error=None`` 时按旧语义处理（已知硬件错误即不值得关增强重试），
+        便于既有调用点与测试渐进迁移。
+
+        ``cpu_codec`` 是 CPU 软编码器取值（'x264' / 'x265'）。当用户选的软编码器是
+        x265 时，CPU 路径仍有一级可降：改用 libx264 重跑。libx265 不一定被编进
+        用户的 FFmpeg，切换实现时也可能带上不被接受的参数，而 libx264 在
+        --enable-gpl 构建里几乎是必然存在的。x264 已是最底层，没有更下一级。
+
+        **硬编回退到 CPU 时同样要带上这一级**：真实场景里降级链被激活的最常见原因
+        就是硬编失败，而那条路径上的 CPU 阶段用的仍是用户配置的 x265 —— 若 x265
+        不可用，此前没有任何下一级，整任务失败（与 README 承诺的「缺失时会自动
+        降级为 libx264 并继续烧录」相反）。
+
+        返回 'hw_no_boost' / 'cpu' / 'cpu_x264' 组成的列表，按执行顺序排列。
+        """
+        encoder = str(actual_encoder or '').strip().lower()
+        codec = normalize_cpu_codec(cpu_codec)
+        if encoder not in ('nvidia', 'intel', 'amd'):
+            if encoder == 'cpu' and codec == 'x265':
+                return ['cpu_x264']
+            return []
+        stages = []
+        if hw_quality_boost:
+            if hw_option_error is None:
+                # 旧语义：不知道细分类型，按「已知硬件错误即不值得关增强」处理
+                worth_disabling_boost = not bool(hw_error_detected)
+            else:
+                # 三种情形必须区分：
+                #   参数类错误（hw_option_error）→ 关增强有可能治好，值得一试；
+                #   已知设备/驱动类错误（hw_error_detected 且非参数类）→ 关增强无效；
+                #   完全未知的错误文本（两者皆假）→ 无法判断，仍先试关增强，
+                #     避免把「只是不认识某个新参数」误判成设备故障而直接掉到 CPU。
+                worth_disabling_boost = bool(hw_option_error) or not bool(hw_error_detected)
+            if worth_disabling_boost:
+                stages.append('hw_no_boost')
+        stages.append('cpu')
+        if codec == 'x265':
+            stages.append('cpu_x264')
+        return stages
+
+    @classmethod
+    def _embed_stage_budget(cls, video_duration, cpu_codec, stage, first_stage_budget):
+        """某个降级阶段按其**实际编码器**估算的预算（秒）。
+
+        硬编回退到 CPU 时，如果这一级要跑 libx265，就必须拿到 x265 的预算（实测慢
+        约 5 倍），否则长视频会在编码中途被强杀，连 x265 -> x264 那一级都轮不到
+        （M2 的另一半：README 承诺「超时预算会按同一倍数放大」，而该路径此前沿用
+        x264 预算）。``cpu_x264`` 阶段反而更快，用 x264 预算即可。
+        """
+        if stage == 'cpu':
+            codec = cpu_codec
+        elif stage == 'cpu_x264':
+            codec = 'x264'
+        else:
+            # 同编码器关增强重试：沿用首轮预算（调用点已自带 300s 下限，这里再兜一次
+            # 让本函数的返回值恒有下限，便于独立校验）。
+            return max(300.0, float(first_stage_budget))
+        return max(300.0, float(cls._estimate_embed_timeout(video_duration, codec)))
+
+    @staticmethod
+    def _drop_same_encoder_stage_after_timeout(retry_stages):
+        """超时失败后剔除「关增强、同编码器重试」这一级。
+
+        超时的含义是「这份活在这个编码器上跑不完」，同编码器关增强重试对长视频
+        通常只是把整片时间再花一次（最现实的失败类型反而拿到最差的降级策略）。
+        因此超时只保留「换编码器」的那几级（CPU / cpu_x264）。
+        """
+        try:
+            return [str(stage) for stage in (retry_stages or []) if str(stage) != 'hw_no_boost']
+        except Exception:
+            return []
+
+    @staticmethod
+    def _describe_hw_failure(actual_encoder, *, timed_out=False, hw_option_error=False,
+                             hw_error_detected=False, boost_enabled=True, returncode=None):
+        """硬编失败的降级归因，供日志与排查使用（纯函数）。
+
+        返回值是稳定的语义键：``timeout`` / ``option_error`` /
+        ``option_error_no_boost`` / ``device_error`` / ``unknown``。
+
+        ``option_error_no_boost`` 存在的意义：质量增强本来就没开时，
+        「先关闭质量增强后用同一编码器重试」是空动作，照搬那句话会把人带偏。
+        """
+        if timed_out:
+            return 'timeout'
+        if hw_option_error:
+            return 'option_error' if boost_enabled else 'option_error_no_boost'
+        if hw_error_detected:
+            return 'device_error'
+        return 'unknown'
 
     @staticmethod
     def _finalize_embedded_video_output(temp_output_path, final_output_path):
@@ -4035,7 +5190,7 @@ class TaskProcessor:
         return r'\N'.join(escaped_lines)
 
     @classmethod
-    def _compose_ass_dialogue_text(cls, lines, override_font_size=None):
+    def _compose_ass_dialogue_text(cls, lines, override_font_size=None, override_outline=None, override_shadow=None):
         escaped_lines = [
             cls._escape_ass_text_line(line)
             for line in (lines or [])
@@ -4052,10 +5207,19 @@ class TaskProcessor:
             override_font_size = 0
         if override_font_size <= 0:
             return payload
-        return f"{{\\fs{override_font_size}}}{payload}"
+        tags = [f"\\fs{override_font_size}"]
+        for name, value in (("bord", override_outline), ("shad", override_shadow)):
+            if value is not None:
+                try:
+                    number = float(value)
+                    if number == number and number not in (float('inf'), float('-inf')):
+                        tags.append(f"\\{name}{cls._format_ass_number(number)}")
+                except Exception:
+                    pass
+        return f"{{{''.join(tags)}}}{payload}"
 
     @classmethod
-    def _build_streaming_ass_style(cls, video_width, video_height):
+    def _build_streaming_ass_style(cls, video_width, video_height, style_overrides=None):
         width, height = cls._resolve_ass_dimensions(video_width, video_height)
 
         style = dict(cls._ASS_STYLE_BASE)
@@ -4114,11 +5278,23 @@ class TaskProcessor:
             'MarginL': side_margin,
             'MarginR': side_margin,
         })
-        return style
+        if not style_overrides:
+            # 未提供覆盖项时返回原样式，保证默认渲染行为与历史版本逐字段一致。
+            return style
+        return apply_style_overrides(style, style_overrides)
 
     @staticmethod
     def _sanitize_ass_font_name(font_family):
-        return str(font_family or 'Arial').replace('\r', ' ').replace('\n', ' ').strip() or 'Arial'
+        # FontName is embedded in force_style, where commas are field separators.
+        return (
+            str(font_family or 'Arial')
+            .replace('\r', ' ')
+            .replace('\n', ' ')
+            .replace(',', ' ')
+            .replace('\\', '/')
+            .strip()
+            or 'Arial'
+        )
 
     @classmethod
     def _resolve_streaming_srt_template_height(cls, video_width, video_height):
@@ -4292,6 +5468,7 @@ class TaskProcessor:
         cues = engine.parse_srt(subtitle_text or '')
         if not cues:
             return []
+        cues = engine.remove_rollup_duplicates(cues)
         total_duration = max(float(cue.get('end', 0.0) or 0.0) for cue in cues)
         # Rendering should preserve validated subtitle content. Hallucination cleanup
         # is part of the ASR generation pipeline and is too destructive here,
@@ -4357,8 +5534,8 @@ class TaskProcessor:
             return False
 
     @classmethod
-    def _build_subtitle_style_description(cls, font_family, video_width, video_height):
-        style = cls._build_streaming_ass_style(video_width, video_height)
+    def _build_subtitle_style_description(cls, font_family, video_width, video_height, style_overrides=None):
+        style = cls._build_streaming_ass_style(video_width, video_height, style_overrides)
         font_name = cls._sanitize_ass_font_name(font_family)
         force_style = {
             'FontName': font_name,
@@ -4370,22 +5547,32 @@ class TaskProcessor:
             'MarginV': str(int(round(style['MarginV']))),
             'Alignment': str(style['Alignment']),
         }
+        # 颜色 / 粗体 / 底板必须一并写进 force_style：libass 的 force_style 是
+        # **逐键覆盖**，只给字体与边距的话，ASS/SSA 源字幕的字色、描边色、粗体与
+        # 半透明底板仍旧来自创作者样式 —— 用户改了「字体颜色」画面上毫无变化，
+        # 而日志照样打印「将以 force_style 覆盖源样式」（实测：同一份配置喂 .srt
+        # 是红字、喂 .ass 仍是白字）。取值已由 ``apply_style_overrides`` 算好，
+        # 这里只做搬运，因此默认配置下写入的仍是历史默认值。
+        for key in cls._FORCE_STYLE_APPEARANCE_KEYS:
+            if key in style:
+                force_style[key] = cls._format_ass_number(style[key])
         return style, force_style
 
     @classmethod
-    def _build_subtitle_force_style(cls, font_family, video_width, video_height):
+    def _build_subtitle_force_style(cls, font_family, video_width, video_height, style_overrides=None):
         _, force_style = cls._build_subtitle_style_description(
             font_family,
             video_width,
             video_height,
+            style_overrides,
         )
         entries = [f"{key}={value}" for key, value in force_style.items()]
         payload = ','.join(entries).replace("'", r"\'")
         return f"force_style='{payload}'"
 
     @classmethod
-    def _estimate_subtitle_layout_limits(cls, video_width, video_height):
-        style = cls._build_streaming_ass_style(video_width, video_height)
+    def _estimate_subtitle_layout_limits(cls, video_width, video_height, style_overrides=None):
+        style = cls._build_streaming_ass_style(video_width, video_height, style_overrides)
         is_portrait = float(style['PlayResY']) > float(style['PlayResX'])
         usable_width = max(
             120.0,
@@ -4403,11 +5590,10 @@ class TaskProcessor:
             # but the partitioner still prefers fewer balanced lines.
             max_lines = 5
         else:
-            # Hard-coded to 1 line for landscape captions. The single-line
-            # priority logic will scale the font down when needed; only if the
-            # text still does not fit will an overflow warning be emitted.
+            # Keep short landscape cues on one line, but allow a balanced
+            # two-line fallback after the minimum safe font size is reached.
             max_line_length = int(cls._clamp(max_line_length, 18.0, 22.0))
-            max_lines = 1
+            max_lines = 2
         return max_line_length, max_lines
 
     @staticmethod
@@ -4582,7 +5768,7 @@ class TaskProcessor:
         if fits:
             return True
 
-        _, override_fits = cls._resolve_safe_override_font_size(
+        _, _, _, override_fits = cls._resolve_safe_override_font_size(
             lines,
             usable_width,
             font_size,
@@ -4788,6 +5974,7 @@ class TaskProcessor:
         font_size,
         outline,
         shadow,
+        max_lines=2,
     ):
         rescue_line_length = int(round(
             cls._estimate_safe_line_units(
@@ -4804,7 +5991,8 @@ class TaskProcessor:
         ))
 
         best_lines = []
-        for line_count in (3, 4):
+        line_limit = max(2, int(max_lines or 2))
+        for line_count in range(2, line_limit + 1):
             candidate_lines = cls._build_optimal_multiline_partition(
                 normalized,
                 max_line_length=rescue_line_length,
@@ -4905,7 +6093,7 @@ class TaskProcessor:
             shadow,
         )
         if fits or max_width <= 0:
-            return None, True
+            return None, None, None, True
 
         min_font_size = max(
             float(cls._ASS_OVERRIDE_FONT_SIZE_MIN),
@@ -4918,14 +6106,26 @@ class TaskProcessor:
         target_font_size = min(float(font_size), target_font_size)
         target_font_size = float(int(max(1, round(target_font_size))))
         if target_font_size >= float(font_size):
-            return None, False
+            return None, None, None, False
 
-        adjusted_outline = cls._clamp(
-            target_font_size * cls._ASS_OVERRIDE_OUTLINE_RATIO,
-            cls._ASS_OVERRIDE_OUTLINE_MIN,
-            cls._ASS_OVERRIDE_OUTLINE_MAX,
+        # Keep the configured outline/shadow proportions when a cue shrinks.
+        # A disabled style component stays disabled in the inline override.
+        outline_ratio = float(outline) / max(1.0, float(font_size))
+        shadow_ratio = float(shadow) / max(1.0, float(font_size))
+        adjusted_outline = (
+            0.0
+            if float(outline) <= 0.0
+            else cls._clamp(
+                target_font_size * outline_ratio,
+                0.0,
+                cls._ASS_OVERRIDE_OUTLINE_MAX,
+            )
         )
-        adjusted_shadow = cls._clamp(target_font_size * 0.016, 0.7, 1.35)
+        adjusted_shadow = (
+            0.0
+            if float(shadow) <= 0.0
+            else cls._clamp(target_font_size * shadow_ratio, 0.0, cls._ASS_SHADOW_MAX)
+        )
         adjusted_fits, _, _, _ = cls._check_ass_lines_width_safety(
             lines,
             usable_width,
@@ -4933,7 +6133,7 @@ class TaskProcessor:
             adjusted_outline,
             adjusted_shadow,
         )
-        return target_font_size, adjusted_fits
+        return target_font_size, adjusted_outline, adjusted_shadow, adjusted_fits
 
     @classmethod
     def _resolve_single_line_scaled_font(
@@ -4967,15 +6167,17 @@ class TaskProcessor:
             return None, None, None
 
         def _fits_at_size(size):
-            test_outline = cls._clamp(
-                size * cls._ASS_OUTLINE_RATIO,
-                cls._ASS_OUTLINE_MIN,
-                cls._ASS_OUTLINE_MAX,
+            outline_ratio = float(outline) / max(1.0, float(font_size))
+            shadow_ratio = float(shadow) / max(1.0, float(font_size))
+            test_outline = (
+                0.0
+                if float(outline) <= 0.0
+                else cls._clamp(size * outline_ratio, 0.0, cls._ASS_OVERRIDE_OUTLINE_MAX)
             )
-            test_shadow = cls._clamp(
-                size * cls._ASS_SHADOW_RATIO,
-                cls._ASS_SHADOW_MIN,
-                cls._ASS_SHADOW_MAX,
+            test_shadow = (
+                0.0
+                if float(shadow) <= 0.0
+                else cls._clamp(size * shadow_ratio, 0.0, cls._ASS_SHADOW_MAX)
             )
             fits, _, _, _ = cls._check_ass_lines_width_safety(
                 single_line,
@@ -5007,15 +6209,17 @@ class TaskProcessor:
         if best_size < min_allowed_font:
             return None, None, None
 
-        best_outline = cls._clamp(
-            best_size * cls._ASS_OUTLINE_RATIO,
-            cls._ASS_OUTLINE_MIN,
-            cls._ASS_OUTLINE_MAX,
+        outline_ratio = float(outline) / max(1.0, float(font_size))
+        shadow_ratio = float(shadow) / max(1.0, float(font_size))
+        best_outline = (
+            0.0
+            if float(outline) <= 0.0
+            else cls._clamp(best_size * outline_ratio, 0.0, cls._ASS_OVERRIDE_OUTLINE_MAX)
         )
-        best_shadow = cls._clamp(
-            best_size * cls._ASS_SHADOW_RATIO,
-            cls._ASS_SHADOW_MIN,
-            cls._ASS_SHADOW_MAX,
+        best_shadow = (
+            0.0
+            if float(shadow) <= 0.0
+            else cls._clamp(best_size * shadow_ratio, 0.0, cls._ASS_SHADOW_MAX)
         )
         return best_size, best_outline, best_shadow
 
@@ -5040,6 +6244,11 @@ class TaskProcessor:
         if cls._is_latin_word_char(left_char) and cls._is_latin_word_char(right_char):
             return True
         if left_char in '([{【（《“‘' or right_char in ')]}】）》」』”’':
+            return True
+        # Do not start a wrapped line with sentence punctuation. Keeping the
+        # punctuation attached to the preceding line also matches libass's
+        # visual rhythm for CJK captions.
+        if right_char in '.,!?;:，。！？；：、…':
             return True
         if left_char.isdigit() and right_char.isascii() and right_char.isalpha():
             return True
@@ -5369,6 +6578,7 @@ class TaskProcessor:
         *,
         prefer_single_line=True,
         single_line_min_font_scale=None,
+        style_overrides=None,
     ):
         # Normalize internal line breaks so that a single SRT cue is always
         # treated as one logical line. The ASS burn-in stage decides whether
@@ -5385,8 +6595,10 @@ class TaskProcessor:
         if not normalized:
             return ('', wrap_meta) if return_meta else ''
 
-        max_line_length, max_lines = cls._estimate_subtitle_layout_limits(video_width, video_height)
-        style = cls._build_streaming_ass_style(video_width, video_height)
+        max_line_length, max_lines = cls._estimate_subtitle_layout_limits(
+            video_width, video_height, style_overrides
+        )
+        style = cls._build_streaming_ass_style(video_width, video_height, style_overrides)
         is_portrait = float(style['PlayResY']) > float(style['PlayResX'])
         usable_width = max(
             120.0,
@@ -5400,6 +6612,8 @@ class TaskProcessor:
             cls._ASS_LANDSCAPE_SINGLE_LINE_LIMIT_MIN,
             cls._ASS_LANDSCAPE_SINGLE_LINE_LIMIT_MAX,
         ))
+        override_outline = None
+        override_shadow = None
 
         # Single-line priority: keep the whole cue on one line if it fits,
         # optionally scaling the font down within the configured range.
@@ -5433,6 +6647,8 @@ class TaskProcessor:
                     ass_text = cls._compose_ass_dialogue_text(
                         wrapped_lines,
                         override_font_size=wrap_meta['font_override'],
+                        override_outline=scaled_outline,
+                        override_shadow=scaled_shadow,
                     )
                     return (ass_text, wrap_meta) if return_meta else ass_text
                 wrapped_lines = cls._build_wrapped_lines_for_ass(
@@ -5504,9 +6720,8 @@ class TaskProcessor:
                     wrap_meta['forced_wrap'] = True
                     fits = portrait_fallback_fits
 
-        # Landscape captions are hard-coded to a single line. Only attempt
-        # multi-line rescue fallbacks when the layout explicitly allows more
-        # than one line (e.g. caller passed prefer_single_line=False).
+        # Landscape captions prefer a single line, then use a balanced
+        # two-line rescue when the configured minimum font still overflows.
         if not fits and not is_portrait and 1 < max_lines < 4:
             landscape_rescue_lines, landscape_rescue_fits = cls._find_landscape_rescue_lines(
                 normalized,
@@ -5515,6 +6730,7 @@ class TaskProcessor:
                 font_size=font_size,
                 outline=outline,
                 shadow=shadow,
+                max_lines=max_lines,
             )
             if landscape_rescue_lines:
                 candidate_lines = landscape_rescue_lines
@@ -5524,7 +6740,7 @@ class TaskProcessor:
                 rescue_lines, rescue_fits = cls._find_safe_hard_wrap_lines(
                     normalized,
                     max_line_length=max(max_line_length - 1, cls._ASS_HARD_WRAP_MIN_LINE_LENGTH),
-                    max_lines=3,
+                    max_lines=max_lines,
                     usable_width=usable_width,
                     font_size=font_size,
                     outline=outline,
@@ -5539,7 +6755,7 @@ class TaskProcessor:
                 deep_rescue_lines, deep_rescue_fits = cls._find_safe_hard_wrap_lines(
                     normalized,
                     max_line_length=max(max_line_length - 2, cls._ASS_HARD_WRAP_MIN_LINE_LENGTH),
-                    max_lines=4,
+                    max_lines=max_lines,
                     usable_width=usable_width,
                     font_size=font_size,
                     outline=outline,
@@ -5552,7 +6768,12 @@ class TaskProcessor:
 
         override_font_size = None
         if not fits and candidate_lines:
-            override_font_size, override_fits = cls._resolve_safe_override_font_size(
+            (
+                override_font_size,
+                override_outline,
+                override_shadow,
+                override_fits,
+            ) = cls._resolve_safe_override_font_size(
                 candidate_lines,
                 usable_width,
                 font_size,
@@ -5566,7 +6787,12 @@ class TaskProcessor:
         if not fits and candidate_lines:
             wrap_meta['overflow_warning'] = True
 
-        ass_text = cls._compose_ass_dialogue_text(candidate_lines, override_font_size=override_font_size)
+        ass_text = cls._compose_ass_dialogue_text(
+            candidate_lines,
+            override_font_size=override_font_size,
+            override_outline=override_outline,
+            override_shadow=override_shadow,
+        )
         return (ass_text, wrap_meta) if return_meta else ass_text
 
     @classmethod
@@ -5627,6 +6853,7 @@ class TaskProcessor:
         if not cues:
             return []
         processed = engine.apply_text_processing(cues)
+        processed = engine.remove_rollup_duplicates(processed)
         return cls._rebalance_split_cue_durations(processed)
 
     @staticmethod
@@ -5769,6 +6996,47 @@ class TaskProcessor:
 
         return resolved_font
 
+    def _resolve_subtitle_style_overrides(self, task_logger=None):
+        """解析烧录字幕的外观配置。
+
+        解析失败时返回 None，此时下游会退回历史默认观感，不会中断烧录。
+        """
+        try:
+            overrides = parse_style_overrides(getattr(self, 'config', {}) or {})
+        except Exception as exc:
+            if task_logger:
+                task_logger.warning(f"解析字幕外观配置失败，回退默认观感: {exc}")
+            return None
+        if task_logger:
+            try:
+                for issue in diagnose_style(overrides) or ():
+                    task_logger.info(f"字幕外观提示: {issue}")
+            except Exception:
+                pass
+        return overrides
+
+    @staticmethod
+    def _style_overrides_differ_from_defaults(style_overrides) -> bool:
+        """判断用户是否**确实修改过**字幕外观配置（与出厂默认不同）。
+
+        ``parse_style_overrides`` 总会返回一份完整字典（未配置的键填默认值），
+        因此不能靠「字典是否为空」判断用户意图。ASS/SSA 输入分支需要这个判据：
+        只有用户真的改过外观时才用 force_style 覆盖源样式，
+        否则保留创作者样式，避免凭空破坏用户手作的 ASS。
+        """
+        if not isinstance(style_overrides, dict):
+            return False
+        try:
+            defaults = parse_style_overrides({})
+        except Exception:
+            return True
+        for key, value in style_overrides.items():
+            if key not in defaults:
+                return True
+            if value != defaults[key]:
+                return True
+        return False
+
     @classmethod
     def _build_default_ass_document(
         cls,
@@ -5779,11 +7047,13 @@ class TaskProcessor:
         *,
         prefer_single_line=True,
         single_line_min_font_scale=None,
+        style_overrides=None,
     ):
         style, force_style = cls._build_subtitle_style_description(
             font_family,
             video_width,
             video_height,
+            style_overrides,
         )
         font_name = force_style['FontName']
         ass_header = (
@@ -5833,6 +7103,7 @@ class TaskProcessor:
                 return_meta=True,
                 prefer_single_line=prefer_single_line,
                 single_line_min_font_scale=single_line_min_font_scale,
+                style_overrides=style_overrides,
             )
             # `return_meta=True` is expected to return a tuple, but keep a safe fallback
             # to satisfy static analysis and guard unexpected call-path changes.
@@ -5886,6 +7157,7 @@ class TaskProcessor:
         font_family=None,
         prefer_single_line=True,
         single_line_min_font_scale=None,
+        style_overrides=None,
     ):
         """将SRT/VTT字幕转换为带默认流媒体样式的ASS格式。"""
         try:
@@ -5912,6 +7184,9 @@ class TaskProcessor:
                 return False
 
             config = getattr(self, 'config', {}) or {}
+            if style_overrides is None:
+                # 未显式指定时按当前配置解析，避免任何调用方漏传导致外观配置静默失效。
+                style_overrides = self._resolve_subtitle_style_overrides(task_logger)
             ass_content = self._build_default_ass_document(
                 cues,
                 font_family=font_family,
@@ -5923,6 +7198,7 @@ class TaskProcessor:
                     if single_line_min_font_scale is not None
                     else config.get('SUBTITLE_SINGLE_LINE_MIN_FONT_SCALE', self._ASS_SINGLE_LINE_FONT_SCALE_MIN)
                 ),
+                style_overrides=style_overrides,
             )
             with open(ass_path, 'w', encoding='utf-8') as ass_file:
                 ass_file.write(ass_content)
@@ -6077,6 +7353,7 @@ class TaskProcessor:
                 except Exception as e:
                     task_logger.warning(f"清理旧临时输出文件失败: {e}")
                 
+                style_overrides = self._resolve_subtitle_style_overrides(task_logger)
                 subtitle_font = self._resolve_subtitle_font(task_logger, temp_fonts_dir)
                 font_family = subtitle_font.get('font_family') or subtitle_font.get('configured_font_name')
                 if task_logger:
@@ -6108,12 +7385,31 @@ class TaskProcessor:
 
                 if subtitle_ext in ('.ass', '.ssa'):
                     shutil.copy2(subtitle_path, render_subtitle_path)
-                    task_logger.info(f"保留源{subtitle_ext.upper()}样式进行烧录")
+                    # ASS/SSA 输入此前一律「保留源样式」，用户设置的字号/颜色/
+                    # 描边/背景全部静默失效，但日志照样打印「字幕外观提示」，
+                    # 让人误以为配置已应用。
+                    # 现在：只有用户**确实改过**外观配置时才用 force_style 覆盖
+                    # 源样式（libass 的 force_style 优先于脚本内样式）；全默认
+                    # 配置下仍保留创作者的源样式，避免凭空破坏用户手作的 ASS。
                     filter_segments = [
                         f"subtitles={render_subtitle_name}",
                         "fontsdir=fonts",
                         "charenc=UTF-8",
                     ]
+                    if self._style_overrides_differ_from_defaults(style_overrides):
+                        force_style = self._build_subtitle_force_style(
+                            font_family, input_width, input_height, style_overrides
+                        )
+                        if force_style:
+                            filter_segments.append(force_style)
+                        task_logger.info(
+                            "ASS/SSA 输入：检测到自定义字幕外观配置，"
+                            "将以 force_style 覆盖源样式后烧录"
+                        )
+                    else:
+                        task_logger.info(
+                            "ASS/SSA 输入：未配置自定义字幕外观，保留源字幕样式进行烧录"
+                        )
                 else:
                     render_subtitle_ext = '.ass'
                     render_subtitle_name = "sub.ass"
@@ -6131,6 +7427,7 @@ class TaskProcessor:
                             'SUBTITLE_SINGLE_LINE_MIN_FONT_SCALE',
                             self._ASS_SINGLE_LINE_FONT_SCALE_MIN,
                         ),
+                        style_overrides=style_overrides,
                     ):
                         task_logger.error("生成清晰ASS字幕失败，无法继续嵌入字幕流程")
                         update_task(task_id, upload_progress=None, status=previous_status, silent=True)
@@ -6289,123 +7586,131 @@ class TaskProcessor:
 
                 # 从配置中获取（可选）自定义视频参数
                 custom_video_params = self._parse_custom_video_params(task_logger)
+                # 编码器附加配置（质量模式/预设/增强开关/色彩元数据/CPU 编码器）
+                encoder_settings = parse_encoder_config(getattr(self, 'config', {}) or {})
 
-                # 根据分辨率确定推荐固定质量值（CRF/CQ，越小质量越高）
-                # 基准：1080p 使用 CRF 23.5
-                def get_recommended_quality(height: int) -> float:
-                    """返回推荐固定质量值（CRF/CQ）"""
-                    if height >= 2160:  # 4K
-                        return 22.5
-                    elif height >= 1440:  # 2K
-                        return 23.0
-                    elif height >= 1080:  # 1080p
-                        return 23.5
-                    elif height >= 720:  # 720p
-                        return 24.5
-                    else:  # 低于 720p
-                        return 25.5
+                # CPU 软编码器（x264 / x265）。与 VIDEO_ENCODER 正交：后者选硬件，
+                # 这里选软编码实现。x265 输出 HEVC，实测编码耗时约为 x264 的 5 倍。
+                cpu_codec = normalize_cpu_codec(encoder_settings.get('cpu_codec'))
 
-                target_quality = get_recommended_quality(input_height)
-                target_quality_str = f"{target_quality:.1f}"
-                target_quality_int = max(0, min(51, int(round(target_quality))))
+                # tune 是按 CPU 编码器各自的白名单校验的：film / stillimage 在 x264
+                # 下合法，在 x265 下会让编码直接失败。用户切到 x265 后这类取值会被
+                # 丢弃，必须显式告知，否则「配置了却没生效」无从察觉。
+                _configured_tune = str(
+                    (getattr(self, 'config', {}) or {}).get('VIDEO_X264_TUNE', '') or ''
+                ).strip()
+                if _configured_tune and not encoder_settings.get('software_tune'):
+                    task_logger.warning(
+                        f"VIDEO_X264_TUNE='{_configured_tune}' 对 {cpu_codec} 不合法，"
+                        f"已忽略该 tune（x265 不支持 film/stillimage）"
+                    )
+
+                # 固定质量值（CRF/CQ/QP，越小质量越高）。auto 模式按分辨率推荐，
+                # manual 模式使用用户在设置页指定的值。
+                target_quality = recommend_quality(input_height)
+                effective_quality = target_quality
+                if (
+                    encoder_settings.get('quality_mode') == 'manual'
+                    and encoder_settings.get('quality_value') is not None
+                ):
+                    effective_quality = float(encoder_settings['quality_value'])
+                target_quality_str = format_quality_value(effective_quality)
+                target_quality_int = max(0, min(51, int(round(effective_quality))))
                 task_logger.info(
-                    f"视频分辨率: {input_width}x{input_height}, 固定质量参数: float={target_quality_str}, int={target_quality_int}"
+                    f"视频分辨率: {input_width}x{input_height}, 推荐质量={format_quality_value(target_quality)}, "
+                    f"实际质量={target_quality_str} (int={target_quality_int}), "
+                    f"质量模式={encoder_settings.get('quality_mode')}, "
+                    f"硬件质量增强={'开' if encoder_settings.get('hw_quality_boost') else '关'}, "
+                    f"硬件档位={encoder_settings.get('hw_quality_level')}"
                 )
 
-                # 针对软编码生成统一参数 (libx264)
-                def build_cpu_params():
-                    if custom_video_params:
-                        return list(custom_video_params)
-                    cpu_preset = normalize_video_cpu_preset(
-                        self.config.get('VIDEO_CPU_PRESET'), 'medium'
+                # 色彩元数据：auto 模式透传源流信息，避免播放器按默认色域解释导致偏色
+                color_params = []
+                color_map = {}
+                try:
+                    color_map = normalize_color_metadata(
+                        encoder_settings.get('color_metadata_mode'),
+                        stream_info,
                     )
-                    # 1440p+ 且超过 10 分钟时使用独立的快速 preset，避免字幕烧录超时。
-                    if input_height >= 1440 and video_duration and video_duration > 600:
-                        cpu_preset = normalize_video_cpu_preset(
-                            self.config.get('VIDEO_CPU_PRESET_HD'), 'veryfast'
-                        )
-                        task_logger.info(
-                            f"检测到 {input_height}p 长视频，CPU preset 自动调整为 {cpu_preset}"
-                        )
-                    # 默认参数：按固定质量（CRF）设置
-                    return [
-                        '-c:v', 'libx264',
-                        '-preset', cpu_preset,
-                        '-crf', target_quality_str,
-                        '-vsync', 'cfr',
-                        '-profile:v', 'high',
-                        '-bf', '2',
-                        '-g', str(gop),
-                        '-pix_fmt', 'yuv420p'
-                    ]
+                    color_params = resolve_color_metadata(
+                        encoder_settings.get('color_metadata_mode'),
+                        stream_info,
+                        logger=task_logger,
+                    )
+                except Exception as color_exc:
+                    task_logger.debug(f"解析色彩元数据失败，跳过色彩参数: {color_exc}")
+                if color_params:
+                    task_logger.info(f"输出色彩元数据: {' '.join(color_params)}")
 
-                def build_nvidia_params():
+                def _video_param_ctx(amd_backend=None, cpu_codec_override=None, hw_quality_boost=None):
+                    """汇总编码上下文，交由 video_encoder_params 统一构造参数。
+
+                    cpu_codec_override 用于 x265 -> x264 降级阶段覆盖用户选择；
+                    为 None 时使用配置里的 VIDEO_CPU_CODEC。这里刻意不与外层的
+                    cpu_codec 同名，避免遮蔽导致「以为读的是配置、其实读的是形参」。
+                    color_map 交给 encoder_params，由它把色彩 VUI 与（x265 的）
+                    质量增强合并成同一条私有参数选项。
+
+                    ``hw_quality_boost`` 显式传入时覆盖 ``encoder_settings`` 里的值。
+                    降级重试必须走这条覆盖通道，**不能**就地改写 ``encoder_settings``：
+                    那是闭包共享的 dict，改掉之后后面的 CPU 回退阶段读到的就是
+                    「增强已关」，用户明明开着增强，回退后的成片却按关闭增强的
+                    基础参数编码（0a98c26 引入的行为）。
+                    """
+                    ctx = {
+                        'height': input_height,
+                        'gop': gop,
+                        'gop_hevc': gop_hevc,
+                        'quality_mode': encoder_settings.get('quality_mode'),
+                        'quality_value': encoder_settings.get('quality_value'),
+                        'cpu_preset': encoder_settings.get('cpu_preset'),
+                        'cpu_preset_hd': encoder_settings.get('cpu_preset_hd'),
+                        'duration_s': video_duration,
+                        'hw_quality_boost': (
+                            encoder_settings.get('hw_quality_boost')
+                            if hw_quality_boost is None
+                            else hw_quality_boost
+                        ),
+                        'hw_quality_level': encoder_settings.get('hw_quality_level'),
+                        'cpu_codec': cpu_codec_override or encoder_settings.get('cpu_codec'),
+                        'software_tune': encoder_settings.get('software_tune'),
+                        'color_map': color_map,
+                        'custom_params': custom_video_params,
+                    }
+                    if amd_backend is not None:
+                        ctx['amd_backend'] = amd_backend
+                    return ctx
+
+                # 针对软编码生成统一参数（libx264 或 libx265，由 VIDEO_CPU_CODEC 决定）。
+                # 色彩 VUI 已由 build_encoder_params 合并在内，调用方不要再另行追加，
+                # 否则 x265 会出现两条 -x265-params 而后者覆盖前者。
+                def build_cpu_params(cpu_codec_override=None, hw_quality_boost=None):
+                    return build_encoder_params(
+                        'cpu',
+                        _video_param_ctx(
+                            cpu_codec_override=cpu_codec_override,
+                            hw_quality_boost=hw_quality_boost,
+                        ),
+                    )
+
+                def build_nvidia_params(hw_quality_boost=None):
                     """生成 NVIDIA NVENC HEVC 编码参数"""
-                    if custom_video_params:
-                        return list(custom_video_params)
-                    return [
-                        '-c:v', 'hevc_nvenc',
-                        '-preset', 'p7',
-                        '-tune', 'hq',
-                        '-rc:v', 'vbr',
-                        '-b:v', '0',
-                        '-cq:v', target_quality_str,
-                        '-vsync', 'cfr',
-                        '-profile:v', 'main',
-                        '-bf', '2',
-                        '-g', str(gop_hevc),
-                        '-pix_fmt', 'yuv420p',
-                        '-tag:v', 'hvc1'
-                    ]
+                    return build_encoder_params(
+                        'nvidia', _video_param_ctx(hw_quality_boost=hw_quality_boost)
+                    )
 
-                def build_intel_params():
+                def build_intel_params(hw_quality_boost=None):
                     """生成 Intel QSV HEVC 编码参数"""
-                    if custom_video_params:
-                        return list(custom_video_params)
-                    return [
-                        '-c:v', 'hevc_qsv',
-                        '-preset', 'veryslow',
-                        '-global_quality', str(target_quality_int),
-                        '-look_ahead', '0',
-                        '-vsync', 'cfr',
-                        '-profile:v', 'main',
-                        '-bf', '2',
-                        '-g', str(gop_hevc),
-                        '-pix_fmt', 'nv12',
-                        '-tag:v', 'hvc1'
-                    ]
+                    return build_encoder_params(
+                        'intel', _video_param_ctx(hw_quality_boost=hw_quality_boost)
+                    )
 
-                def build_amd_params():
+                def build_amd_params(hw_quality_boost=None):
                     """生成 AMD AMF/VAAPI HEVC 编码参数"""
-                    if custom_video_params:
-                        return list(custom_video_params)
-                    amd_backend = _detect_amd_backend()
-                    
-                    if amd_backend == 'amf':
-                        # AMF (Windows)
-                        return [
-                            '-c:v', 'hevc_amf',
-                            '-usage', 'transcoding',
-                            '-quality', 'balanced',
-                            '-rc', 'qvbr',
-                            '-qvbr_quality_level', str(target_quality_int),
-                            '-vsync', 'cfr',
-                            '-profile:v', 'main',
-                            '-g', str(gop_hevc),
-                            '-pix_fmt', 'yuv420p',
-                            '-tag:v', 'hvc1'
-                        ]
-                    else:
-                        # VAAPI (Linux)
-                        return [
-                            '-vaapi_device', '/dev/dri/renderD128',
-                            '-c:v', 'hevc_vaapi',
-                            '-qp', str(target_quality_int),
-                            '-vsync', 'cfr',
-                            '-profile:v', 'main',
-                            '-g', str(gop_hevc),
-                            '-tag:v', 'hvc1'
-                        ]
+                    return build_encoder_params(
+                        'amd',
+                        _video_param_ctx(_detect_amd_backend(), hw_quality_boost=hw_quality_boost),
+                    )
 
                 def is_vaapi_encoder() -> bool:
                     """检查当前是否使用 VAAPI 编码器（需要特殊的滤镜链处理）"""
@@ -6485,10 +7790,71 @@ class TaskProcessor:
                         task_logger.info(f"使用 AMD {encoder_name} HEVC 硬件编码（backend={amd_backend}）")
                 else:
                     vparams = build_cpu_params()
-                    task_logger.info("使用 CPU 软编码 (libx264)")
+                    task_logger.info(
+                        f"使用 CPU 软编码 ({'libx265' if cpu_codec == 'x265' else 'libx264'})"
+                    )
 
                 # 音频优先直拷 AAC，非 AAC 再按源码率上限转 AAC
                 aparams = self._build_audio_transcode_params(audio_info)
+
+                # 软件编码的色彩 VUI 不再在这里追加：libx264/libx265 会静默忽略
+                # -color_primaries/-color_trc，必须用编码器私有参数补写，而 x265 的
+                # 质量增强与 VUI 必须写进**同一条** -x265-params（实测两条选项时后者
+                # 完全覆盖前者）。因此合并动作放在 build_encoder_params 内部完成，
+                # 这里只回显，避免两处各追加一条而互相覆盖。
+                #
+                # 「我们写了哪条、有没有写」由模块给出（custom_params_vui_report），
+                # 不在这里扫 vparams 猜：vparams 会先原样铺开用户的自定义参数，用户给
+                # **另一个**编码器写了私有参数时（切换 VIDEO_CPU_CODEC 后忘了删旧参数），
+                # 扫到的第一条 -x26?-params 不是我们写的那条，日志会按错误的编码器口径
+                # 说反（R5-1）。
+                if custom_video_params:
+                    _vui_option, _vui_codec, _vui_reason = custom_params_vui_report(
+                        custom_video_params, cpu_codec, color_map
+                    )
+                else:
+                    # 内置参数分支：没有用户参数可让位，VUI 由 build_encoder_params 直接写入
+                    _vui_option = (
+                        private_param_option_name(cpu_codec) if actual_encoder == 'cpu' else ''
+                    )
+                    _vui_codec = cpu_codec
+                    _vui_reason = VUI_REPORT_WRITTEN if _vui_option else VUI_REPORT_NOTHING
+
+                if _vui_reason == VUI_REPORT_WRITTEN:
+                    _vui_index = vparams.index(_vui_option) if _vui_option in vparams else -1
+                    _vui_value = (
+                        vparams[_vui_index + 1]
+                        if 0 <= _vui_index < len(vparams) - 1
+                        else ''
+                    )
+                    if _vui_index >= 0:
+                        task_logger.info(f"软件编码私有参数: {_vui_option} {_vui_value}")
+                elif _vui_reason == VUI_REPORT_USER_NO_VUI:
+                    # 用户自带该编码器的 -x26?-params 但里面没有色彩键：模块不覆盖用户
+                    # 配置，因此本次**没有**补写色彩 VUI。此前这里照样打印「软件编码
+                    # 私有参数: …」，看起来等同于「VUI 已写入」，用户只能从画面偏色去猜。
+                    task_logger.warning(
+                        "自定义视频参数里的 %s 未包含色彩键（colorprim/transfer/"
+                        "colormatrix）：本次不覆盖用户配置，输出码流未补写原色与"
+                        "传递特性",
+                        private_param_option_name(_vui_codec),
+                    )
+                elif _vui_reason == VUI_REPORT_USER_VUI:
+                    task_logger.info(
+                        "色彩 VUI 由用户自定义的 %s 提供：本次不覆盖用户配置",
+                        private_param_option_name(_vui_codec),
+                    )
+                elif _vui_reason == VUI_REPORT_USER_OWNS_CODEC and actual_encoder == 'cpu':
+                    # 用户在不透明参数里接管了编码器选择：VIDEO_CPU_CODEC 不生效，
+                    # 色彩 VUI 也按识别结果决定是否补写。不说明的话，日志看起来
+                    # 像「私有参数没写」等于「没有可写的东西」。
+                    task_logger.warning(
+                        "自定义视频参数已指定编码器：VIDEO_CPU_CODEC 不生效；"
+                        "仅在能识别为 libx264/libx265 时才补写色彩 VUI 私有参数"
+                    )
+
+                main_color_params = list(color_params)
+
                 task_logger.info(f"视频编码参数: {' '.join(vparams)}")
                 task_logger.info(f"音频编码参数: {' '.join(aparams)}")
 
@@ -6507,234 +7873,366 @@ class TaskProcessor:
                     vparams=vparams,
                     aparams=aparams,
                     output_video=simple_output,
+                    color_params=main_color_params,
                 )
                 
                 task_logger.debug(f"FFmpeg命令: {' '.join(cmd)}")
                 task_logger.debug(f"临时目录: {temp_dir}")
                 
                 # 设置超时时间（根据视频时长估算）
-                timeout = self._estimate_embed_timeout(video_duration)
+                timeout = self._estimate_embed_timeout(
+                    video_duration, cpu_codec if actual_encoder == 'cpu' else None
+                )
                 
                 task_logger.debug(f"设置处理超时时间: {timeout//60} 分钟")
                 
-                # 执行FFmpeg命令并实时获取进度
-                process = subprocess.Popen(
-                    cmd, 
-                    stdout=subprocess.PIPE, 
-                    stderr=subprocess.PIPE, 
-                    text=True, 
-                    cwd=temp_dir,  # 在临时目录执行
-                    encoding='utf-8',
-                    errors='replace'  # 遇到无法解码的字符时用?替换
-                )
-                
-                # 创建线程来读取输出，避免管道阻塞
-                output_queue = queue.Queue()
-                error_queue = queue.Queue()
-                
-                def read_output():
-                    try:
-                        # 检查 process.stdout 是否为 None
-                        if process.stdout is not None:
-                            for line in process.stdout:
-                                output_queue.put(('stdout', line.strip()))
-                        else:
-                            task_logger.warning("process.stdout 为 None，无法读取输出")
-                    except:
-                        pass
-                    finally:
-                        output_queue.put(('stdout', None))
-                
-                def read_error():
-                    try:
-                        # 检查 process.stderr 是否为 None
-                        if process.stderr is not None:
-                            for line in process.stderr:
-                                error_queue.put(('stderr', line.strip()))
-                        else:
-                            task_logger.warning("process.stderr 为 None，无法读取错误输出")
-                    except:
-                        pass
-                    finally:
-                        error_queue.put(('stderr', None))
-                
-                # 启动读取线程
-                output_thread = threading.Thread(target=read_output, daemon=True)
-                error_thread = threading.Thread(target=read_error, daemon=True)
-                output_thread.start()
-                error_thread.start()
-                
-                # 实时解析进度
-                last_time = 0
-                start_time = time.time()
-                last_progress_time = start_time
-                error_messages = []
-                
-                while True:
-                    if is_task_cancelled(task_id):
-                        task_logger.info("检测到任务取消请求，终止FFmpeg转码")
-                        process.terminate()
-                        try:
-                            process.wait(timeout=PROCESS_TERMINATE_WAIT_SECONDS)
-                        except subprocess.TimeoutExpired:
-                            if process.poll() is None:
-                                process.kill()
-                        raise TaskCancelledError("任务已取消")
-                    # 检查超时
-                    current_time = time.time()
-                    if current_time - start_time > timeout:
-                        task_logger.error(f"FFmpeg处理超时（{timeout//60}分钟），强制终止")
-                        process.terminate()
-                        try:
-                            process.wait(timeout=PROCESS_TERMINATE_WAIT_SECONDS)
-                        except subprocess.TimeoutExpired:
-                            if process.poll() is None:
-                                process.kill()
-                        break
-                    
-                    # 检查进程状态
-                    if process.poll() is not None:
-                        break
-                    
-                    # 读取输出
-                    try:
-                        msg_type, line = output_queue.get(timeout=1)
-                        if line is None:
-                            break
-                        
-                        if line.startswith('out_time_us='):
-                            try:
-                                # 解析当前处理时间（微秒）
-                                time_us = int(line.split('=')[1])
-                                current_time = time_us / 1000000.0  # 转换为秒
-                                
-                                if video_duration and current_time > last_time:
-                                    progress = min((current_time / video_duration) * 100, 100)
-                                    # 更新任务进度显示
-                                    update_task(task_id, upload_progress=f"{progress:.1f}%", silent=True)
-                                    last_time = current_time
-                                    last_progress_time = time.time()
-                            except (ValueError, IndexError):
-                                continue
-                    except queue.Empty:
-                        # 检查是否长时间没有进度更新（可能卡死了）
-                        if time.time() - last_progress_time > 300:  # 5分钟没有进度更新
-                            task_logger.debug("长时间没有进度更新，可能处理卡死")
-                        continue
-                    
-                    # 读取错误信息
-                    try:
-                        msg_type, error_line = error_queue.get_nowait()
-                        if error_line:
-                            error_messages.append(error_line)
-                            if len(error_messages) > 50:  # 限制错误信息数量
-                                error_messages.pop(0)
-                    except queue.Empty:
-                        pass
-                
-                # 等待进程完成
-                try:
-                    process.wait(timeout=30)  # 最多等待30秒
-                except subprocess.TimeoutExpired:
-                    task_logger.error("进程未能在30秒内正常结束，强制终止")
-                    process.kill()
+                # 执行 FFmpeg 命令并实时获取进度。
+                # 抽成可复用函数：硬件编码失败时需要按「硬编关增强 → CPU」分级重试，
+                # 每次都走同一套进度解析与超时/取消处理，避免逻辑分叉。
+                def _execute_embed(embed_cmd, run_timeout, stage_label=''):
+                    stage_suffix = f"[{stage_label}] " if stage_label else ''
+                    proc = subprocess.Popen(
+                        embed_cmd,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                        cwd=temp_dir,  # 在临时目录执行
+                        encoding='utf-8',
+                        errors='replace'  # 遇到无法解码的字符时用?替换
+                    )
 
-                if process.returncode == 0 and os.path.exists(simple_output):
+                    # 创建线程来读取输出，避免管道阻塞
+                    stage_output_queue = queue.Queue()
+                    stage_error_queue = queue.Queue()
+
+                    def read_stream(stream, target_queue, stream_name):
+                        try:
+                            if stream is not None:
+                                for raw_line in stream:
+                                    target_queue.put(raw_line.strip())
+                            else:
+                                task_logger.warning(f"{stage_suffix}process.{stream_name} 为 None，无法读取输出")
+                        except Exception:
+                            pass
+                        finally:
+                            target_queue.put(None)
+
+                    # 启动读取线程
+                    output_thread = threading.Thread(
+                        target=read_stream,
+                        args=(proc.stdout, stage_output_queue, 'stdout'),
+                        daemon=True,
+                    )
+                    error_thread = threading.Thread(
+                        target=read_stream,
+                        args=(proc.stderr, stage_error_queue, 'stderr'),
+                        daemon=True,
+                    )
+                    output_thread.start()
+                    error_thread.start()
+
+                    # 实时解析进度
+                    stage_last_time = 0
+                    stage_start_time = time.time()
+                    stage_last_progress_time = stage_start_time
+                    stage_error_messages = []
+                    stage_timed_out = False
+
+                    while True:
+                        if is_task_cancelled(task_id):
+                            task_logger.info(f"{stage_suffix}检测到任务取消请求，终止FFmpeg转码")
+                            proc.terminate()
+                            try:
+                                proc.wait(timeout=PROCESS_TERMINATE_WAIT_SECONDS)
+                            except subprocess.TimeoutExpired:
+                                if proc.poll() is None:
+                                    proc.kill()
+                            raise TaskCancelledError("任务已取消")
+                        # 检查超时
+                        if time.time() - stage_start_time > run_timeout:
+                            task_logger.error(f"{stage_suffix}FFmpeg处理超时（{run_timeout//60}分钟），强制终止")
+                            # 标记「这是超时」而不是靠错误文本推断：超时被杀时
+                            # stderr 里没有设备/参数类关键字，按「未知错误」处理会
+                            # 让长视频先按同一硬编器把整片再跑一遍（最现实的失败
+                            # 类型反而拿到最差的降级策略）。
+                            stage_timed_out = True
+                            proc.terminate()
+                            try:
+                                proc.wait(timeout=PROCESS_TERMINATE_WAIT_SECONDS)
+                            except subprocess.TimeoutExpired:
+                                if proc.poll() is None:
+                                    proc.kill()
+                            break
+
+                        # 检查进程状态
+                        if proc.poll() is not None:
+                            break
+
+                        # 读取输出
+                        try:
+                            line = stage_output_queue.get(timeout=1)
+                            if line is None:
+                                break
+
+                            if line.startswith('out_time_us='):
+                                try:
+                                    # 解析当前处理时间（微秒）
+                                    time_us = int(line.split('=')[1])
+                                    current_time = time_us / 1000000.0  # 转换为秒
+
+                                    if video_duration and current_time > stage_last_time:
+                                        progress = min((current_time / video_duration) * 100, 100)
+                                        # 更新任务进度显示
+                                        update_task(task_id, upload_progress=f"{progress:.1f}%", silent=True)
+                                        stage_last_time = current_time
+                                        stage_last_progress_time = time.time()
+                                except (ValueError, IndexError):
+                                    continue
+                        except queue.Empty:
+                            # 检查是否长时间没有进度更新（可能卡死了）
+                            if time.time() - stage_last_progress_time > 300:  # 5分钟没有进度更新
+                                task_logger.debug(f"{stage_suffix}长时间没有进度更新，可能处理卡死")
+                            continue
+
+                        # 读取错误信息
+                        try:
+                            error_line = stage_error_queue.get_nowait()
+                            if error_line:
+                                stage_error_messages.append(error_line)
+                                if len(stage_error_messages) > 50:  # 限制错误信息数量
+                                    stage_error_messages.pop(0)
+                        except queue.Empty:
+                            pass
+
+                    # 等待进程完成
+                    try:
+                        proc.wait(timeout=30)  # 最多等待30秒
+                    except subprocess.TimeoutExpired:
+                        task_logger.error(f"{stage_suffix}进程未能在30秒内正常结束，强制终止")
+                        proc.kill()
+
+                    # 进程退出后必须把管线里剩余的错误行排空：读取线程只 start 不
+                    # join 时，`Unrecognized option` / `Error setting option` 这类
+                    # 参数错误恰好落在 stderr 最后几行，会被竞态漏掉 —— 而它们正是
+                    # 分级降级决策依赖的信号。先 join 让线程读到 EOF，再排空队列。
+                    for stream_thread in (output_thread, error_thread):
+                        try:
+                            stream_thread.join(timeout=1.0)
+                        except Exception:
+                            pass
+                    for _ in range(200):
+                        try:
+                            drained = stage_error_queue.get_nowait()
+                        except queue.Empty:
+                            break
+                        if drained:
+                            stage_error_messages.append(drained)
+                            if len(stage_error_messages) > 50:  # 限制错误信息数量
+                                stage_error_messages.pop(0)
+
+                    error_text = '\n'.join(stage_error_messages)
+                    return proc.returncode, error_text, os.path.exists(simple_output), stage_timed_out
+
+                # 超时预算必须从**首次尝试之前**开始计：此前 deadline 在首轮返回
+                # 之后才建立，首轮已消耗的时间没有从预算里扣掉。
+                embed_started_at = time.monotonic()
+                first_stage_budget = max(300.0, float(timeout))
+                process_returncode, error_output_full, output_ready, first_timed_out = _execute_embed(
+                    cmd, first_stage_budget
+                )
+
+                if process_returncode == 0 and output_ready:
                     # 成功：优先原子替换，避免重复复制大文件
                     self._finalize_embedded_video_output(simple_output, embedded_video_path)
                     _log_output_media_summary(embedded_video_path)
                     # 结束日志：成功
                     task_logger.info(f"字幕嵌入完成: {embedded_video_path}")
-                    
+
                     # 清除进度显示并恢复之前的状态
                     update_task(task_id, upload_progress=None, status=previous_status, silent=True)
                     return embedded_video_path
-                else:
-                    # 收集错误信息
-                    error_output_full = '\n'.join(error_messages) if error_messages else "无详细错误信息"
-                    error_output_tail = '\n'.join(error_messages[-50:]) if error_messages else "无详细错误信息"
-                    task_logger.error(f"字幕嵌入失败 (返回码: {process.returncode})")
-                    task_logger.error(f"错误信息(尾部): {error_output_tail}")
 
-                    # 针对硬件编码失败自动降级至 CPU 重试一次
-                    should_retry_cpu = False
-                    hw_error_detected = self._is_known_hw_encoder_error(error_output_full)
-                    if hw_error_detected:
-                        should_retry_cpu = True
-                    # 如果选择了硬编但返回码非零，也尝试一次CPU（但记录原因）
-                    if actual_encoder in ('nvidia', 'intel', 'amd') and process.returncode != 0:
-                        if not hw_error_detected:
-                            task_logger.warning(f"硬件编码器 {actual_encoder} 失败（返回码: {process.returncode}），未检测到已知硬件错误，仍尝试 CPU 回退")
-                        should_retry_cpu = True
+                # 收集错误信息
+                error_output_tail = error_output_full.strip() or "无详细错误信息"
+                task_logger.error(f"字幕嵌入失败 (返回码: {process_returncode})")
+                # 必须 join：直接把 splitlines() 的 list 插进 f-string 会打印
+                # Python repr（`['...', '...']`），硬编失败时日志几乎不可读。
+                task_logger.error(
+                    "错误信息(尾部): %s", '\n'.join(error_output_tail.splitlines()[-50:])
+                )
 
-                    if should_retry_cpu:
-                        if is_task_cancelled(task_id):
-                            task_logger.info("检测到任务取消请求，跳过FFmpeg回退方案")
-                            raise TaskCancelledError("任务已取消")
-                        task_logger.warning("检测到硬件编码不可用或字幕滤镜异常，尝试使用CPU编码回退方案...")
-                        vparams = build_cpu_params()
-                        cmd_retry = self._build_embed_ffmpeg_cmd(
-                            ffmpeg_bin=ffmpeg_bin,
-                            input_video=simple_video,
-                            vf_filter=vf_filter,
-                            vparams=vparams,
-                            aparams=aparams,
-                            output_video=simple_output,
+                def _rebuild_hw_params(boost_enabled):
+                    """按同一硬件编码器重建参数（用于关闭质量增强后的降级重试）。
+
+                    通过 ``hw_quality_boost`` 覆盖通道传值，不改共享 dict ——
+                    就地改写会让后面的 CPU 回退阶段也读到「增强已关」。
+                    """
+                    if actual_encoder == 'nvidia':
+                        return build_nvidia_params(hw_quality_boost=boost_enabled)
+                    if actual_encoder == 'intel':
+                        return build_intel_params(hw_quality_boost=boost_enabled)
+                    if actual_encoder == 'amd':
+                        return build_amd_params(hw_quality_boost=boost_enabled)
+                    return build_cpu_params(hw_quality_boost=boost_enabled)
+
+                # 分级降级：硬编+质量增强失败时，先尝试关闭增强保留硬件加速，
+                # 仍失败才退回 CPU。直接跳 CPU 会让可用 GPU 白白闲置。
+                # 但设备/驱动类错误关掉增强没有任何作用，直接走 CPU ——
+                # 否则会按同一硬编器把整部视频白跑一遍。
+                hw_error_detected = self._is_known_hw_encoder_error(error_output_full)
+                hw_option_error = self._is_hw_option_error(error_output_full)
+                boost_enabled = bool(encoder_settings.get('hw_quality_boost'))
+                if actual_encoder in ('nvidia', 'intel', 'amd'):
+                    failure_kind = self._describe_hw_failure(
+                        actual_encoder,
+                        timed_out=first_timed_out,
+                        hw_option_error=hw_option_error,
+                        hw_error_detected=hw_error_detected,
+                        boost_enabled=boost_enabled,
+                        returncode=process_returncode,
+                    )
+                    if failure_kind == 'timeout':
+                        task_logger.warning(
+                            f"硬件编码器 {actual_encoder} 处理超时，跳过关增强重试直接回退 CPU 编码"
                         )
-                        task_logger.debug(f"回退FFmpeg命令: {' '.join(cmd_retry)}")
-
-                        # 重新执行（缩短超时以避免长时间卡住）
-                        process2 = subprocess.Popen(
-                            cmd_retry,
-                            stdout=subprocess.PIPE,
-                            stderr=subprocess.PIPE,
-                            text=True,
-                            cwd=temp_dir,
-                            encoding='utf-8',
-                            errors='replace'
+                    elif failure_kind == 'option_error':
+                        task_logger.warning(
+                            f"硬件编码器 {actual_encoder} 不接受某个选项，"
+                            f"先关闭质量增强后用同一编码器重试"
                         )
-                        try:
-                            fallback_start_time = time.time()
-                            fallback_timeout = max(300, int(timeout))
-                            while process2.poll() is None:
-                                if is_task_cancelled(task_id):
-                                    task_logger.info("检测到任务取消请求，终止FFmpeg回退转码")
-                                    process2.terminate()
-                                    try:
-                                        process2.wait(timeout=PROCESS_TERMINATE_WAIT_SECONDS)
-                                    except subprocess.TimeoutExpired:
-                                        if process2.poll() is None:
-                                            process2.kill()
-                                    raise TaskCancelledError("任务已取消")
-                                if time.time() - fallback_start_time > fallback_timeout:
-                                    task_logger.error(f"FFmpeg CPU回退处理超时（{fallback_timeout//60}分钟），强制终止")
-                                    process2.terminate()
-                                    try:
-                                        process2.wait(timeout=PROCESS_TERMINATE_WAIT_SECONDS)
-                                    except subprocess.TimeoutExpired:
-                                        if process2.poll() is None:
-                                            process2.kill()
-                                    break
-                                time.sleep(1)
-                            stdout2, stderr2 = process2.communicate(timeout=5)
-                        except subprocess.TimeoutExpired:
-                            process2.kill()
-                            stdout2, stderr2 = process2.communicate()
+                    elif failure_kind == 'option_error_no_boost':
+                        # 质量增强本来就没开，「先关增强重试」是空动作：此前的日志
+                        # 照搬这句话，会把人往错的方向带（关闭后仍会失败）。
+                        task_logger.warning(
+                            f"硬件编码器 {actual_encoder} 不接受某个选项，且质量增强未开启，"
+                            f"直接回退 CPU 编码"
+                        )
+                    elif failure_kind == 'device_error':
+                        task_logger.warning(
+                            f"硬件编码器 {actual_encoder} 报设备/驱动类错误，"
+                            f"关闭质量增强无效，直接回退 CPU 编码"
+                        )
+                    else:
+                        task_logger.warning(
+                            f"硬件编码器 {actual_encoder} 失败（返回码: {process_returncode}），"
+                            f"未检测到已知硬件错误，仍尝试降级重试"
+                        )
+                retry_stages = self._resolve_embed_retry_stages(
+                    actual_encoder,
+                    encoder_settings.get('hw_quality_boost'),
+                    hw_error_detected,
+                    hw_option_error,
+                    cpu_codec,
+                )
+                if first_timed_out:
+                    retry_stages = self._drop_same_encoder_stage_after_timeout(retry_stages)
 
-                        if process2.returncode == 0 and os.path.exists(simple_output):
-                            self._finalize_embedded_video_output(simple_output, embedded_video_path)
-                            _log_output_media_summary(embedded_video_path)
-                            # 结束日志：成功（CPU回退）
-                            task_logger.info(f"字幕嵌入完成: {embedded_video_path}（CPU回退）")
-                            update_task(task_id, upload_progress=None, status=previous_status, silent=True)
-                            return embedded_video_path
-                        else:
-                            task_logger.error("CPU回退方案仍然失败")
-                            if stderr2:
-                                task_logger.error(f"FFmpeg错误(回退): {stderr2.splitlines()[-50:]}")
+                # 总预算 = 首轮尝试 + 各降级阶段各自的合理预算（从首轮**之前**开始
+                # 计）。单阶段上限取该阶段编码器的估算，因此 libx265 阶段拿到的是
+                # 放大后的 5 倍预算，而不会挤掉首轮的时间；阶段数由
+                # _resolve_embed_retry_stages 固定（至多 3 级），总时长有界。
+                # 此前 deadline 建在首轮返回之后（首轮不计入），且 CPU 回退阶段
+                # 一律沿用 x264 预算 —— 长视频会在 x265 编码中途被强杀。
+                def _stage_budget(stage):
+                    return self._embed_stage_budget(
+                        video_duration, cpu_codec, stage, first_stage_budget
+                    )
 
-                    update_task(task_id, upload_progress=None, status=previous_status, silent=True)
-                    return None
+                overall_deadline = embed_started_at + first_stage_budget + sum(
+                    _stage_budget(stage) for stage in retry_stages
+                )
+                # 最坏挂起时长在日志里可见：新增 cpu_x264 一级后 20 分钟素材的
+                # 总预算可达 8 小时（x265 的 CPU 阶段单级就是 5 倍），卡住的 ffmpeg
+                # 光看日志无法判断上限，排查时只能猜。这里记一条 info。
+                if retry_stages:
+                    task_logger.info(
+                        "降级重试预算：首轮 %d 分钟 + %s = 最坏总时长约 %d 分钟（%s）",
+                        int(first_stage_budget // 60),
+                        ' + '.join(
+                            f'{stage} {int(_stage_budget(stage) // 60)} 分钟'
+                            for stage in retry_stages
+                        ),
+                        int((overall_deadline - embed_started_at) // 60),
+                        '/'.join(retry_stages),
+                    )
+
+                for stage in retry_stages:
+                    if is_task_cancelled(task_id):
+                        task_logger.info("检测到任务取消请求，跳过FFmpeg回退方案")
+                        raise TaskCancelledError("任务已取消")
+
+                    remaining_s = overall_deadline - time.monotonic()
+                    if remaining_s <= 0:
+                        task_logger.warning(
+                            "回退总超时预算已耗尽，跳过剩余降级阶段: %s",
+                            '/'.join(retry_stages[retry_stages.index(stage):]),
+                        )
+                        break
+
+                    if stage == 'hw_no_boost':
+                        stage_label = f"{actual_encoder} 关闭质量增强"
+                        task_logger.warning("硬件编码或质量增强参数不被支持，尝试关闭质量增强后用同一编码器重试...")
+                        stage_vparams = _rebuild_hw_params(False)
+                        stage_filter = final_vf
+                        stage_color_params = list(color_params)
+                    elif stage == 'cpu_x264':
+                        # x265 不可用（未编进 FFmpeg）或其参数不被接受：改用 libx264
+                        # 重跑。滤镜链与通用色彩选项不变，只有软件编码实现换掉。
+                        stage_label = 'CPU 软编码 (libx265 回退至 libx264)'
+                        task_logger.warning(
+                            "libx265 不可用或其参数不被接受，改用 libx264 软编码重试..."
+                        )
+                        stage_vparams = build_cpu_params(cpu_codec_override='x264')
+                        stage_filter = vf_filter
+                        stage_color_params = list(color_params)
+                    else:
+                        stage_label = 'CPU 软编码'
+                        task_logger.warning("尝试使用CPU编码回退方案...")
+                        stage_vparams = build_cpu_params()
+                        stage_filter = vf_filter
+                        stage_color_params = list(color_params)
+
+                    # 每个阶段只拿「总预算减去已用掉的部分」，且单阶段不得超过**该
+                    # 阶段自身编码器**的合理预算（否则硬编回退到 libx265 时会拿到
+                    # x264 的预算，长视频在编码中途被杀，连 x265 -> x264 那一级都
+                    # 轮不到）；用 60s 兜底避免预算耗尽时把阶段压成 0。
+                    stage_budget = _stage_budget(stage)
+                    stage_timeout = int(max(60.0, min(remaining_s, stage_budget)))
+
+                    cmd_retry = self._build_embed_ffmpeg_cmd(
+                        ffmpeg_bin=ffmpeg_bin,
+                        input_video=simple_video,
+                        vf_filter=stage_filter,
+                        vparams=stage_vparams,
+                        aparams=aparams,
+                        output_video=simple_output,
+                        color_params=stage_color_params,
+                    )
+                    task_logger.debug(f"回退FFmpeg命令({stage_label}): {' '.join(cmd_retry)}")
+
+                    retry_returncode, retry_error, retry_ready, _stage_timed_out = _execute_embed(
+                        cmd_retry, stage_timeout, stage_label
+                    )
+                    if retry_returncode == 0 and retry_ready:
+                        self._finalize_embedded_video_output(simple_output, embedded_video_path)
+                        _log_output_media_summary(embedded_video_path)
+                        task_logger.info(f"字幕嵌入完成: {embedded_video_path}（{stage_label}回退）")
+                        update_task(task_id, upload_progress=None, status=previous_status, silent=True)
+                        return embedded_video_path
+
+                    task_logger.error(f"{stage_label}回退方案仍然失败 (返回码: {retry_returncode})")
+                    if retry_error:
+                        task_logger.error(f"FFmpeg错误({stage_label}回退): {retry_error.splitlines()[-50:]}")
+
+                    # 清理上一阶段可能残留的半成品输出，避免下一次重试用旧文件误判成功
+                    try:
+                        if os.path.exists(simple_output):
+                            os.remove(simple_output)
+                    except Exception as cleanup_exc:
+                        task_logger.warning(f"清理回退残留输出失败: {cleanup_exc}")
+
+                update_task(task_id, upload_progress=None, status=previous_status, silent=True)
+                return None
             
             finally:
                 # 清理残留临时输出
@@ -6810,6 +8308,11 @@ class TaskProcessor:
             "pix_fmt": None,
             "codec_name": None,
             "bit_rate": None,
+            # 色彩元数据：转码时透传，避免播放器按默认色域解释导致偏色
+            "color_space": None,
+            "color_primaries": None,
+            "color_transfer": None,
+            "color_range": None,
         }
         try:
             # subprocess/json handled at module level where needed
@@ -6842,6 +8345,10 @@ class TaskProcessor:
                         info['height'] = s.get('height')
                         info['pix_fmt'] = s.get('pix_fmt')
                         info['codec_name'] = s.get('codec_name')
+                        info['color_space'] = s.get('color_space')
+                        info['color_primaries'] = s.get('color_primaries')
+                        info['color_transfer'] = s.get('color_transfer')
+                        info['color_range'] = s.get('color_range')
                         bit_rate = s.get('bit_rate')
                         if bit_rate:
                             try:
@@ -6944,28 +8451,71 @@ class TaskProcessor:
             'OPENAI_BASE_URL': self.config.get('OPENAI_BASE_URL', ''),
             'OPENAI_MODEL_NAME': self.config.get('OPENAI_MODEL_NAME', 'gpt-3.5-turbo'),
             'OPENAI_THINKING_ENABLED': self.config.get('OPENAI_THINKING_ENABLED', False),
+            'OPENAI_REASONING_EFFORT': self.config.get('OPENAI_REASONING_EFFORT', 'auto'),
+            'OPENAI_TIMEOUT_SECONDS': self.config.get('OPENAI_TIMEOUT_SECONDS', 600),
+            'AI_FAILOVER_TIMEOUT_SECONDS': self.config.get('AI_FAILOVER_TIMEOUT_SECONDS', 8),
+            # 兜底端点：显式透传，确保 get_ai_client 能拿到（统一客户端也会从全局配置补齐）
+            'FALLBACK_OPENAI_API_KEY': self.config.get('FALLBACK_OPENAI_API_KEY', ''),
+            'FALLBACK_OPENAI_BASE_URL': self.config.get('FALLBACK_OPENAI_BASE_URL', ''),
+            'FALLBACK_OPENAI_MODEL_NAME': self.config.get('FALLBACK_OPENAI_MODEL_NAME', ''),
             'FIXED_PARTITION_ID': self.config.get('FIXED_PARTITION_ID', ''),
         }
         
-        if self.config.get('GENERATE_TAGS', True) and (title or description):
-            tags = generate_acfun_tags(
-                title, 
-                description, 
-                openai_config=openai_config,
-                task_id=task_id
-            )
-            # 限制标签数量不超过6个
-            if tags:
-                tags = tags[:6]
-                update_task(task_id, tags_generated=json.dumps(tags, ensure_ascii=False))
+        # 预设标签（Issue #139）：启用且非空时，预设排在任务已有标签之前，
+        # AI 只补齐剩余名额（落盘上限取 bilibili 的 12，AcFun 上传时再截到 6）。
+        preset_tags = parse_preset_tags(self.config.get('PRESET_TAGS', ''))
+        preset_effective = is_preset_tags_effective(self.config)
+
+        if not preset_effective:
+            # 预设未生效：完全保留既有行为（AI 6 标签 / 失败或禁用写空列表）
+            if self.config.get('GENERATE_TAGS', True) and (title or description):
+                tags = generate_acfun_tags(
+                    title, 
+                    description, 
+                    openai_config=openai_config,
+                    task_id=task_id
+                )
+                # 限制标签数量不超过6个
+                if tags:
+                    tags = tags[:6]
+                    update_task(task_id, tags_generated=json.dumps(tags, ensure_ascii=False))
+                else:
+                    task_logger.warning("标签生成失败")
+                    update_task(task_id, tags_generated=json.dumps([], ensure_ascii=False))
             else:
-                task_logger.warning("标签生成失败")
+                task_logger.warning("标签生成已禁用或缺少必要信息")
                 update_task(task_id, tags_generated=json.dumps([], ensure_ascii=False))
+
+            task_logger.info(f"标签生成完成: {task.get('tags_generated', '[]')}")
+            return True
+
+        existing_tags = _normalize_tags_list(task.get('tags_generated'))
+        ai_tags = []
+        if self.config.get('GENERATE_TAGS', True):
+            if title or description:
+                raw_tags = generate_acfun_tags(
+                    title,
+                    description,
+                    openai_config=openai_config,
+                    task_id=task_id,
+                    avoid_tags=preset_tags,
+                ) or []
+                ai_tags = [str(tag).strip() for tag in raw_tags if str(tag or '').strip()]
+            else:
+                task_logger.warning("缺少标题和简介，跳过 AI 标签补齐（仅使用预设标签）")
         else:
-            task_logger.warning("标签生成已禁用或缺少必要信息")
-            update_task(task_id, tags_generated=json.dumps([], ensure_ascii=False))
-            
-        task_logger.info(f"标签生成完成: {task.get('tags_generated', '[]')}")
+            task_logger.info("自动生成标签已禁用，仅使用预设标签")
+
+        merged_tags = merge_tags(
+            preset_tags,
+            existing_tags + ai_tags,
+            limit=BILIBILI_TAG_LIMIT,
+        )
+        update_task(task_id, tags_generated=json.dumps(merged_tags, ensure_ascii=False))
+        task_logger.info(
+            f"预设标签生效：预设 {len(preset_tags)} 个 / AI 补齐 {len(ai_tags)} 个"
+            f" -> {json.dumps(merged_tags, ensure_ascii=False)}"
+        )
         return True
     
     def _recommend_partition(self, task_id, task_logger):
@@ -7000,7 +8550,13 @@ class TaskProcessor:
             'OPENAI_BASE_URL': self.config.get('OPENAI_BASE_URL', ''),
             'OPENAI_MODEL_NAME': self.config.get('OPENAI_MODEL_NAME', 'gpt-3.5-turbo'),
             'OPENAI_THINKING_ENABLED': self.config.get('OPENAI_THINKING_ENABLED', False),
+            'OPENAI_REASONING_EFFORT': self.config.get('OPENAI_REASONING_EFFORT', 'auto'),
+            'AI_FAILOVER_TIMEOUT_SECONDS': self.config.get('AI_FAILOVER_TIMEOUT_SECONDS', 8),
             'OPENAI_TIMEOUT_SECONDS': self.config.get('OPENAI_TIMEOUT_SECONDS', 600),
+            # 兜底端点：显式透传，确保 get_ai_client 能拿到（统一客户端也会从全局配置补齐）
+            'FALLBACK_OPENAI_API_KEY': self.config.get('FALLBACK_OPENAI_API_KEY', ''),
+            'FALLBACK_OPENAI_BASE_URL': self.config.get('FALLBACK_OPENAI_BASE_URL', ''),
+            'FALLBACK_OPENAI_MODEL_NAME': self.config.get('FALLBACK_OPENAI_MODEL_NAME', ''),
             'FIXED_PARTITION_ID': self.config.get('FIXED_PARTITION_ID', ''),
             'FIXED_PARTITION_ID_BILIBILI': self.config.get('FIXED_PARTITION_ID_BILIBILI', ''),
             'RECOMMEND_PARTITION_WITH_COVER': self.config.get('RECOMMEND_PARTITION_WITH_COVER', False),
@@ -7167,6 +8723,10 @@ class TaskProcessor:
     
     def _moderate_content(self, task_id, task_logger):
         """内容审核"""
+        if not self.config.get('CONTENT_MODERATION_ENABLED', False):
+            task_logger.info("内容审核已禁用")
+            return
+
         from modules.content_moderator import AlibabaCloudModerator
         
         task = get_task(task_id)
@@ -7219,7 +8779,7 @@ class TaskProcessor:
             'ALIYUN_CONTENT_MODERATION_REGION': self.config.get('ALIYUN_CONTENT_MODERATION_REGION', 'cn-shanghai')
         }
         
-        text_moderation_service = self.config.get('ALIYUN_TEXT_MODERATION_SERVICE', 'comment_detection')
+        text_moderation_service = self.config.get('ALIYUN_TEXT_MODERATION_SERVICE') or 'comment_detection_pro'
         task_logger.info(f"使用阿里云文本审核服务类型: {text_moderation_service}")
 
         moderator = AlibabaCloudModerator(aliyun_config, task_id)
@@ -7242,14 +8802,31 @@ class TaskProcessor:
         else:
             task_logger.info("没有标签需要审核。")
         
-        cover_result = {"pass": True, "details": [{"label": "skipped", "suggestion": "pass", "reason": "封面审核已禁用"}]}
+        cover_result = {"pass": True, "status": "disabled", "details": [{"label": "skipped", "suggestion": "pass", "reason": "封面审核已禁用"}]}
+        if self.config.get('CONTENT_MODERATION_COVER_ENABLED', False):
+            image_service = self.config.get('ALIYUN_IMAGE_MODERATION_SERVICE') or 'baselineCheck'
+            task_logger.info(f"开始视频封面审核，服务类型: {image_service}")
+            try:
+                cover_path = self._recover_cover_path(task_id, task.get('cover_path_local', ''), task_logger)
+                cover_result = moderator.moderate_image(cover_path, service_type=image_service)
+            except Exception as exc:
+                task_logger.error(f"封面审核失败: {exc}")
+                cover_result = {
+                    "pass": False,
+                    "status": "error",
+                    "details": [{"label": "error", "suggestion": "review", "reason": "封面审核失败，请检查封面文件与审核服务"}],
+                }
+            task_logger.info(f"封面审核结果: {cover_result}")
         
         moderation_result = {
             "title": title_result,
             "description": description_result,
             "tags": tags_moderation_result, # 添加标签审核结果
             "cover": cover_result,
-            "overall_pass": title_result.get("pass", True) and description_result.get("pass", True) and tags_moderation_result.get("pass", True) # 整体通过需要标签也通过
+            "overall_pass": (title_result.get("pass", True)
+                             and description_result.get("pass", True)
+                             and tags_moderation_result.get("pass", True)
+                             and cover_result.get("pass", False))
         }
         
         task_logger.info(f"综合审核结果: overall_pass={moderation_result['overall_pass']}")
@@ -7268,6 +8845,11 @@ class TaskProcessor:
                 task_logger.warning("标签未通过审核")
                 for detail in tags_moderation_result.get("details", []):
                     task_logger.warning(f"标签问题: {detail.get('label')} - {detail.get('reason')}")
+
+            if not cover_result.get("pass", False):
+                task_logger.warning("封面未通过审核")
+                for detail in cover_result.get("details", []):
+                    task_logger.warning(f"封面问题: {detail.get('label')} - {detail.get('reason')}")
         
         update_task(
             task_id,
@@ -7278,19 +8860,45 @@ class TaskProcessor:
             task_logger.info("内容审核通过")
         else:
             task_logger.info("内容审核不通过，需要人工审核")
-            update_task(task_id, status=TASK_STATES['AWAITING_REVIEW'])
+            update_task(
+                task_id,
+                status=TASK_STATES['AWAITING_REVIEW'],
+                error_category=CONTENT_MODERATION_ERROR_CATEGORY,
+            )
 
-    def _get_embedded_video_candidate(self, video_path: str) -> str:
+    def _get_embedded_video_candidate(self, video_path: str, subtitle_paths=None) -> str:
+        """返回可复用的带字幕视频路径。
+
+        复用的前提是产物不能比字幕文件更旧 —— 否则字幕已重新生成，
+        旧的 ``_with_subtitle.mp4`` 会把错误字幕继续带到成片里。
+        """
+        def _is_fresh(candidate: str) -> bool:
+            if not candidate or not os.path.exists(candidate):
+                return False
+            try:
+                candidate_mtime = os.path.getmtime(candidate)
+            except OSError:
+                return False
+            for subtitle_path in (subtitle_paths or []):
+                if not subtitle_path or not os.path.exists(subtitle_path):
+                    continue
+                try:
+                    if os.path.getmtime(subtitle_path) > candidate_mtime + 1e-6:
+                        return False
+                except OSError:
+                    continue
+            return True
+
         if not video_path:
             return ''
         if os.path.exists(video_path):
             base_name_no_ext = os.path.splitext(os.path.basename(video_path))[0]
-            if base_name_no_ext.endswith('_with_subtitle'):
+            if base_name_no_ext.endswith('_with_subtitle') and _is_fresh(video_path):
                 return video_path
         video_dir = os.path.dirname(video_path)
         video_name = os.path.splitext(os.path.basename(video_path))[0]
         candidate = os.path.join(video_dir, f"{video_name}_with_subtitle.mp4")
-        return candidate if os.path.exists(candidate) else ''
+        return candidate if _is_fresh(candidate) else ''
 
     def _resolve_existing_subtitle_assets(self, task_id: str, task: dict, task_dir: str):
         def _existing_path(value):
@@ -7351,18 +8959,46 @@ class TaskProcessor:
         try:
             _raise_if_cancelled(task_id, task_logger)
             task_dir = os.path.dirname(video_path)
-            reusable_embedded_video = self._get_embedded_video_candidate(video_path)
-            if reusable_embedded_video:
+
+            # 门控先于旧产物复用：否则质检失败的标记会被已存在的 _with_subtitle.mp4
+            # 完全绕过，成片继续沿用旧的错误字幕。
+            #
+            # 注意这里是「延迟拦截」而不是直接 return：直接返回会连带阻断下面的
+            # ASR 重新生成分支，导致用户修好 VAD 配置后重跑依然拿不到字幕。
+            # 正确语义是——既有（可能已被判定不合格的）产物不得复用烧录，
+            # 但新一轮 ASR 产物仍可在复位标记并重新质检后烧录。
+            embed_quality_state = str(task.get('subtitle_quality_state') or '').strip().lower() or 'ok'
+            qc_failed = task.get('subtitle_qc_failed') == 1
+            embed_blocked = not _subtitle_embed_allowed(
+                self.config,
+                embed_quality_state,
+                qc_failed,
+                qc_reason=task.get('subtitle_qc_reason'),
+                task_logger=task_logger,
+            )
+            if embed_blocked:
+                task_logger.warning(
+                    "上传前烧录被门控拦截（quality_state=%s, qc_failed=%s）：不会复用既有字幕产物",
+                    embed_quality_state,
+                    qc_failed,
+                )
+
+            config_embed_enabled = _as_bool(self.config.get('SUBTITLE_EMBED_IN_VIDEO', True))
+            embed_allowed = config_embed_enabled and not embed_blocked
+
+            reusable_embedded_video = self._get_embedded_video_candidate(
+                video_path,
+                subtitle_paths=_candidate_subtitle_paths(task, task_dir),
+            )
+            if reusable_embedded_video and not embed_blocked:
                 if reusable_embedded_video != video_path:
                     update_task(task_id, video_path_local=reusable_embedded_video)
                 task_logger.info("检测到已存在带字幕视频，复用现有转码产物")
                 return get_task(task_id)
+            if reusable_embedded_video and embed_blocked:
+                task_logger.info("检测到既有带字幕视频，但本次被门控拦截，不复用该转码产物")
 
-            if task.get('subtitle_qc_failed') == 1:
-                task_logger.warning("检测到字幕质检已失败，跳过上传前的字幕处理")
-                return get_task(task_id)
-
-            should_embed_subtitle = _as_bool(self.config.get('SUBTITLE_EMBED_IN_VIDEO', True))
+            should_embed_subtitle = embed_allowed
             translation_enabled = _as_bool(self.config.get('SUBTITLE_TRANSLATION_ENABLED', False))
             subtitle_path_original, subtitle_path_translated, subtitle_language = self._resolve_existing_subtitle_assets(
                 task_id, task, task_dir
@@ -7384,6 +9020,22 @@ class TaskProcessor:
             if subtitle_path_translated and os.path.exists(subtitle_path_translated):
                 if not should_embed_subtitle:
                     task_logger.info("检测到已存在翻译字幕且未开启烧录，复用现有字幕产物")
+                    return get_task(task_id)
+                # 质检对象必须是**源**字幕：``translated_*.srt`` 不匹配
+                # ``asr_*`` 前缀，把它传进质检闸门会被判为「非 ASR 产物」而直接
+                # 放行 —— 译文由 ASR 源字幕翻译而来，源头不合格就没有烧录价值。
+                # 源字幕缺失时退回译文本身，但必须把来源（任务里记录的源字幕路径）
+                # 显式继承过去，否则那条退回分支恒为放行（force_asr 的意义所在）。
+                recorded_original = str(task.get('subtitle_path_original') or '')
+                if subtitle_path_original and os.path.exists(subtitle_path_original):
+                    qc_target = subtitle_path_original
+                    qc_force_asr = None
+                else:
+                    qc_target = subtitle_path_translated
+                    qc_force_asr = _is_asr_subtitle_artifact(task_id, recorded_original)
+                if not self._ensure_asr_subtitle_qc(
+                    task_id, qc_target, task_logger, embed_quality_state, force_asr=qc_force_asr
+                )[0]:
                     return get_task(task_id)
 
                 embedded_video_path = self._embed_subtitle_in_video(
@@ -7407,6 +9059,10 @@ class TaskProcessor:
             if subtitle_path_original and (str(subtitle_language or '').startswith('zh') or not translation_enabled):
                 if not should_embed_subtitle:
                     task_logger.info("检测到已存在字幕且未开启烧录，复用现有字幕产物")
+                    return get_task(task_id)
+                if not self._ensure_asr_subtitle_qc(
+                    task_id, subtitle_path_original, task_logger, embed_quality_state
+                )[0]:
                     return get_task(task_id)
 
                 embedded_video_path = self._embed_subtitle_in_video(
@@ -7445,14 +9101,9 @@ class TaskProcessor:
             if _is_asr_enabled(self.config):
                 if translation_enabled:
                     task_logger.info("上传前执行字幕处理：启用字幕翻译，先尝试ASR/翻译/嵌入")
-                    if task.get('subtitle_qc_failed') == 1:
-                        task_logger.warning("检测到字幕质检已失败，跳过上传前的字幕处理")
-                    else:
-                        self._translate_subtitle(task_id, task_logger)
+                    self._translate_subtitle(task_id, task_logger)
                 else:
-                    if task.get('subtitle_qc_failed') == 1:
-                        task_logger.warning("检测到字幕质检已失败，跳过上传前的ASR处理")
-                    elif not subtitle_files:
+                    if not subtitle_files:
                         task_logger.info("上传前执行字幕处理：启用ASR但未启用字幕翻译，生成基础字幕文件")
                         try:
                             from modules.speech_recognition import create_speech_recognizer_from_config
@@ -7467,38 +9118,88 @@ class TaskProcessor:
                             asr_ext = '.srt' if str(self.config.get('SPEECH_RECOGNITION_OUTPUT_FORMAT', 'srt')).lower() == 'srt' else '.vtt'
                             asr_subtitle_path = os.path.join(task_dir, f"asr_{task_id}{asr_ext}")
                             _raise_if_cancelled(task_id, task_logger)
+                            # 新一轮 ASR 即将复位全部旧标记，因此本轮产物可按配置重新
+                            # 决定是否烧录（不再受入口时的 embed_blocked 约束）。
+                            should_embed_subtitle = config_embed_enabled
+                            update_task(
+                                task_id,
+                                asr_warning_message=None,
+                                subtitle_qc_failed=0,
+                                subtitle_qc_reason=None,
+                                subtitle_qc_score=None,
+                                subtitle_qc_checked_at=None,
+                                subtitle_warning_message=None,
+                                subtitle_quality_state=None,
+                            )
                             out_path = recognizer.transcribe_video_to_subtitles(video_path, asr_subtitle_path)
                             update_task(task_id, status=prev_status2)
+                            quality_state = (
+                                str(getattr(recognizer, 'last_quality_state', '') or 'ok').strip().lower()
+                                or 'ok'
+                            )
                             if out_path and os.path.exists(out_path):
-                                qc_passed = self._run_subtitle_qc(task_id, out_path, task_logger)
                                 detected_lang = self._detect_subtitle_language(out_path)
                                 update_task(
                                     task_id,
+                                    asr_warning_message=(getattr(recognizer, 'last_warning_message', '') or None),
+                                    subtitle_quality_state=quality_state,
                                     subtitle_path_original=out_path,
                                     subtitle_path_translated=None,
                                     subtitle_language_detected=detected_lang
                                 )
                                 task_logger.info(f"ASR 生成基础字幕成功: {os.path.basename(out_path)}")
-                                if should_embed_subtitle and qc_passed:
-                                    embedded_video_path = self._embed_subtitle_in_video(
-                                        task_id, video_path, out_path, task_logger
+
+                                if quality_state == 'failed' and _as_bool(
+                                    self.config.get('ASR_FAILURE_BLOCKS_EMBED', True)
+                                ):
+                                    task_logger.error(
+                                        "上传前 ASR 质量结局为 failed，拒绝烧录字幕并继续上传原视频"
                                     )
-                                    if embedded_video_path:
-                                        update_task(
-                                            task_id,
-                                            video_path_local=embedded_video_path,
-                                            subtitle_path_original=out_path,
-                                            subtitle_path_translated=None,
-                                            subtitle_language_detected=detected_lang,
-                                            subtitle_warning_message=None,
+                                    self._quarantine_rejected_subtitle(out_path, task_logger)
+                                    update_task(
+                                        task_id,
+                                        subtitle_warning_message='asr_failed_block_embed',
+                                    )
+                                elif should_embed_subtitle:
+                                    qc_result = self._run_subtitle_qc(
+                                        task_id,
+                                        out_path,
+                                        task_logger,
+                                        strict=(quality_state == 'degraded'),
+                                    )
+                                    # 质检裁决统一走 ``_qc_result_allows_embed``：
+                                    # 用户主动关闭质检（SUBTITLE_QC_DISABLED）按配置放行；
+                                    # 「质检没跑成」（None）则由逃生口
+                                    # ASR_FAILURE_BLOCKS_EMBED 决定（此前这条路径完全不
+                                    # 读逃生口，与 README 的承诺相反）。
+                                    if _qc_result_allows_embed(qc_result, self.config):
+                                        embedded_video_path = self._embed_subtitle_in_video(
+                                            task_id, video_path, out_path, task_logger
                                         )
-                                        task_logger.info("ASR 字幕烧录完成")
+                                        if embedded_video_path:
+                                            update_task(
+                                                task_id,
+                                                video_path_local=embedded_video_path,
+                                                subtitle_path_original=out_path,
+                                                subtitle_path_translated=None,
+                                                subtitle_language_detected=detected_lang,
+                                                subtitle_warning_message=None,
+                                            )
+                                            task_logger.info("ASR 字幕烧录完成")
+                                        else:
+                                            task_logger.warning("ASR 字幕烧录失败，保留原视频继续上传")
+                                            update_task(task_id, subtitle_warning_message='subtitle_embed_failed')
                                     else:
-                                        task_logger.warning("ASR 字幕烧录失败，保留原视频继续上传")
-                                        update_task(task_id, subtitle_warning_message='subtitle_embed_failed')
-                                elif should_embed_subtitle and not qc_passed:
-                                    task_logger.warning("ASR 字幕质检未通过，跳过上传前烧录")
+                                        reason_text = 'qc_unavailable' if qc_result is None else 'subtitle_qc_rejected'
+                                        task_logger.warning(f"ASR 字幕质检未通过（{reason_text}），跳过上传前烧录")
+                                        self._quarantine_rejected_subtitle(out_path, task_logger)
+                                        update_task(task_id, subtitle_warning_message=reason_text)
                             else:
+                                update_task(
+                                    task_id,
+                                    asr_warning_message=(getattr(recognizer, 'last_warning_message', '') or None),
+                                    subtitle_quality_state='failed',
+                                )
                                 self._mark_subtitle_issue(task_id, 'asr_no_subtitle')
                                 task_logger.warning("ASR 未能生成字幕，继续上传流程")
                     else:
@@ -7544,6 +9245,28 @@ class TaskProcessor:
                 update_task(task_id, status=TASK_STATES['COMPLETED'], error_message=None, upload_progress=None)
             return
 
+        cover_check_pending = _needs_cover_moderation(task, self.config)
+        if cover_check_pending:
+            task_logger.info("上传前补充历史任务的封面审核")
+            self._moderate_content(task_id, task_logger)
+            task = get_task(task_id)
+            if not task:
+                return
+
+        cover_check_enabled = (self.config.get('CONTENT_MODERATION_ENABLED', False)
+                               and self.config.get('CONTENT_MODERATION_COVER_ENABLED', False))
+        if cover_check_pending or (cover_check_enabled and not allow_missing_translations):
+            moderation = _safe_json_loads(task.get('moderation_result'), {})
+            cover_result = moderation.get('cover') if isinstance(moderation, dict) else None
+            if (not isinstance(moderation, dict)
+                    or (not allow_missing_translations and moderation.get('overall_pass') is not True)
+                    or not isinstance(cover_result, dict) or cover_result.get('pass') is not True
+                    or _needs_cover_moderation(task, self.config)):
+                task_logger.info("封面审核未完成或内容需要人工处理，暂停上传")
+                update_task(task_id, status=TASK_STATES['AWAITING_REVIEW'],
+                            error_category=CONTENT_MODERATION_ERROR_CATEGORY)
+                return
+
         if upload_target == UPLOAD_TARGET_BOTH:
             task_logger.info("双平台上传将字幕预处理延后到各平台上传阶段执行，确保视频已下载后再处理字幕")
             subtitle_prepared_in_this_round = False
@@ -7588,7 +9311,7 @@ class TaskProcessor:
             return None
 
         from modules.utils import safe_str
-        completed_stages = _get_completed_stages(task)
+        completed_stages = _get_completed_stages(task, getattr(self, 'config', None))
 
         def _has_usable_text(current_task):
             title_text = safe_str(current_task.get('video_title_translated') or current_task.get('video_title_original'))
@@ -7596,10 +9319,24 @@ class TaskProcessor:
             return bool(title_text or description_text)
 
         tags = _normalize_tags_list(task.get('tags_generated'))
-        if self.config.get('GENERATE_TAGS', True) and not tags:
+        # 预设标签生效时同样要走标签阶段：即便「自动生成标签」关闭，也要把预设标签
+        # 落到任务上（与 run_task 的阶段门控同口径）。这里只在标签为空时补跑，
+        # 避免每次强制上传都重新调用标签 AI（已有标签的任务在上传路径仍会合并预设）。
+        preset_effective = is_preset_tags_effective(self.config)
+        if (self.config.get('GENERATE_TAGS', True) or preset_effective) and not tags:
             if _has_usable_text(task):
                 task_logger.info("强制上传前检测到标签为空，继续执行标签生成阶段")
                 self._generate_tags(task_id, task_logger)
+                task = get_task(task_id) or task
+                completed_stages = _mark_stage_done(task_id, completed_stages, PIPELINE_STAGE_GENERATE_TAGS)
+            elif preset_effective:
+                preset_only = parse_preset_tags(self.config.get('PRESET_TAGS', ''))
+                task_logger.warning("强制上传前标签缺失且缺少标题和简介，改为只写入预设标签")
+                update_task(
+                    task_id,
+                    tags_generated=json.dumps(preset_only, ensure_ascii=False),
+                    silent=True,
+                )
                 task = get_task(task_id) or task
                 completed_stages = _mark_stage_done(task_id, completed_stages, PIPELINE_STAGE_GENERATE_TAGS)
             else:
@@ -7776,8 +9513,13 @@ class TaskProcessor:
         # 重新设置状态为上传中（字幕翻译可能已在上述步骤执行）
         update_task(task_id, status=TASK_STATES['UPLOADING'])
 
-        # 解析标签
-        tags = _normalize_tags_list(task.get('tags_generated') if task else None)
+        # 解析标签（预设标签生效时：预设在前，其余标签紧随，并按 AcFun 上限截断）
+        tags = resolve_upload_tags(
+            self.config,
+            task.get('tags_generated') if task else None,
+            PLATFORM_ACFUN,
+            logger_obj=task_logger,
+        )
         
         # 获取元数据
         metadata_path = task.get('metadata_json_path_local', '') if task else ''
@@ -7809,11 +9551,28 @@ class TaskProcessor:
                     if tag_value.lower() == normalized_uploader:
                         continue
                     cleaned_tags.append(tag_value)
-                tags = [uploader_tag] + cleaned_tags
-                if len(tags) > 6:
-                    tags = tags[:6]
+                # 传给 AcFun 的列表必须按 AcFun 上限截断，但**回写不能用这份截断结果**：
+                # both 场景下 bilibili 之后会从库里重新读标签（_upload_to_target 固定
+                # AcFun → bilibili 顺序），写回 6 个会把平台上限内本可保留的标签一并丢掉
+                # （PR #147 复审 P2-2）。因此回写按 bilibili 上限重新解析一次原始标签，
+                # 只在本次上传参数上应用 AcFun 上限。
+                upload_tags = [uploader_tag] + cleaned_tags
+                tags = upload_tags[:6]
                 try:
-                    update_task(task_id, tags_generated=json.dumps(tags, ensure_ascii=False))
+                    persist_base = resolve_upload_tags(
+                        self.config,
+                        task.get('tags_generated') if task else None,
+                        PLATFORM_BILIBILI,
+                    )
+                    persisted_tags = [uploader_tag] + [
+                        safe_str(tag).strip()
+                        for tag in persist_base
+                        if safe_str(tag).strip() and safe_str(tag).strip().lower() != normalized_uploader
+                    ]
+                    update_task(
+                        task_id,
+                        tags_generated=json.dumps(persisted_tags[:BILIBILI_TAG_LIMIT], ensure_ascii=False),
+                    )
                 except Exception:
                     pass
         
@@ -7908,6 +9667,20 @@ class TaskProcessor:
                     status=TASK_STATES['COMPLETED'],
                     acfun_upload_response=json.dumps(result, ensure_ascii=False)
                 )
+                # 单平台(AcFun)上传成功后立即删除本地文件，腾出磁盘空间，
+                # 避免大视频长期占用磁盘导致后续任务因 No space left on device 失败。
+                # 双平台(both)场景由 B 站上传分支（最后平台）统一删除，这里不重复删。
+                try:
+                    if (
+                        self.config.get('DELETE_DOWNLOAD_FILES_AFTER_UPLOAD', False)
+                        and _get_task_upload_target(task) == UPLOAD_TARGET_ACFUN
+                    ):
+                        if delete_task_files(task_id):
+                            task_logger.info(f"AcFun 上传完成，已删除本地文件释放空间: {task_id}")
+                        else:
+                            task_logger.warning(f"AcFun 上传完成，但本地文件删除失败，请手动清理: {task_id}")
+                except Exception as _e:
+                    task_logger.warning(f"上传后删除本地文件失败（不影响已完成的 AcFun 上传）: {_e}")
             else:
                 task_logger.error(f"视频上传失败: {result}")
                 update_task(
@@ -7979,8 +9752,13 @@ class TaskProcessor:
 
         update_task(task_id, status=TASK_STATES['UPLOADING'], upload_progress='0.0%')
 
-        tags = []
-        tags = _normalize_tags_list(task.get('tags_generated') if task else None)
+        # 解析标签（预设标签生效时：预设在前，其余标签紧随，并按 bilibili 上限截断）
+        tags = resolve_upload_tags(
+            self.config,
+            task.get('tags_generated') if task else None,
+            PLATFORM_BILIBILI,
+            logger_obj=task_logger,
+        )
 
         metadata_path = task.get('metadata_json_path_local', '') if task else ''
         original_url = task.get('youtube_url', '') if task else ''
@@ -8106,7 +9884,10 @@ class TaskProcessor:
             return
 
         try:
-            uploader = BilibiliUploader(cookie_file=bilibili_cookies_path)
+            uploader = BilibiliUploader(
+                cookie_file=bilibili_cookies_path,
+                submit_api=self.config.get('BILIBILI_SUBMIT_API', 'auto'),
+            )
             last_progress_text = '0.0%'
 
             def _normalize_progress_text(progress_text):
@@ -8160,6 +9941,23 @@ class TaskProcessor:
                     bilibili_upload_response=json.dumps(result, ensure_ascii=False),
                     upload_progress=None
                 )
+                # 上传到 B 站成功后立即删除本地文件，腾出磁盘空间，
+                # 避免大视频（如 CS2 比赛直播流，单条可达十余 GB）长期占用磁盘，
+                # 导致后续任务因「No space left on device」而失败。
+                # - bilibili 单平台：此处即为最后平台，直接删除；
+                # - both 双平台：AcFun 已先上传完成，B 站为最后平台，同样删除；
+                # - acfun 单平台：不会进入本分支，由 AcFun 分支处理。
+                try:
+                    if (
+                        self.config.get('DELETE_DOWNLOAD_FILES_AFTER_UPLOAD', False)
+                        and _get_task_upload_target(task) != UPLOAD_TARGET_ACFUN
+                    ):
+                        if delete_task_files(task_id):
+                            task_logger.info(f"bilibili 上传完成，已删除本地文件释放空间: {task_id}")
+                        else:
+                            task_logger.warning(f"bilibili 上传完成，但本地文件删除失败，请手动清理: {task_id}")
+                except Exception as _e:
+                    task_logger.warning(f"上传后删除本地文件失败（不影响已完成的 B 站上传）: {_e}")
             else:
                 task_logger.error(f"bilibili上传失败: {result}")
                 update_task(
@@ -8202,6 +10000,10 @@ def start_task(task_id, config=None):
         logger.warning(f"任务 {task_id} 状态为 {task['status']}，不能启动")
         return False
     
+    # 放弃的失败任务可能没有 worker 负责在 finally 清理取消事件；重试前仅在任务不活动时清除旧标记。
+    if not _is_task_active(task_id):
+        clear_task_cancel(task_id, clear_flag=True)
+
     # 如果没有提供配置，尝试从Flask app获取
     if not config:
         try:
@@ -8299,23 +10101,29 @@ def get_global_task_processor(config=None):
         TaskProcessor: 全局任务处理器实例
     """
     global _global_task_processor
-    
-    if _global_task_processor is None:
-        logger.info("创建全局任务处理器实例")
-        _global_task_processor = TaskProcessor(config)
-    elif config:
-        logger.info("配置已更新，刷新全局任务处理器运行时配置")
-        _global_task_processor.refresh_config(config)
-    
-    return _global_task_processor
+
+    with _GLOBAL_TASK_PROCESSOR_LOCK:
+        if _global_task_processor is None:
+            logger.info("创建全局任务处理器实例")
+            _global_task_processor = TaskProcessor(config)
+        elif config:
+            logger.info("配置已更新，刷新全局任务处理器运行时配置")
+            _global_task_processor.refresh_config(config)
+
+        return _global_task_processor
+
 
 def shutdown_global_task_processor():
     """关闭全局任务处理器"""
     global _global_task_processor
-    if _global_task_processor:
-        _global_task_processor.shutdown()
-        _global_task_processor = None
-        logger.info("全局任务处理器已关闭")
+    with _GLOBAL_TASK_PROCESSOR_LOCK:
+        processor = _global_task_processor
+        if processor:
+            try:
+                processor.shutdown()
+            finally:
+                _global_task_processor = None
+            logger.info("全局任务处理器已关闭")
 
 # 初始化数据库
 init_db() 

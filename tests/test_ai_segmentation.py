@@ -464,15 +464,20 @@ class ParseIndexRangesTests(unittest.TestCase):
         with self.assertRaises(AISegmentationError):
             _parse_index_ranges(raw, word_count=4)
 
-    def test_gap_in_ranges_filled(self):
-        raw = '[[0, 1], [3, 4]]'  # 缺少 2，应并入前一段
-        result = _parse_index_ranges(raw, word_count=5)
-        self.assertEqual(result, [(0, 4)])
+    # 以下两个用例原先断言 _fill_gap_ranges 会"修复"AI 的非法索引（缺口并入前一段 /
+    # 尾部追加到末尾）。该行为已按审计结论移除：修补会把 [(0,1),(3,4)] 塌缩成
+    # [(0,4)]（遗漏词 2 的内容被静默并入前一条）并把 [(0,1)] 拉成 [(0,3)]，
+    # 用错误的分段掩盖模型返回非法索引的事实。现在缺口/尾部未覆盖一律判非法，
+    # 抛 AISegmentationError 交给上层降级到段级/基线，保证内容完整。
+    def test_gap_in_ranges_rejected(self):
+        raw = '[[0, 1], [3, 4]]'  # 缺少 2 → 违约，必须拒绝
+        with self.assertRaises(AISegmentationError):
+            _parse_index_ranges(raw, word_count=5)
 
-    def test_incomplete_coverage_filled(self):
-        raw = '[[0, 1]]'  # 只覆盖 0-1，尾部追加到最后
-        result = _parse_index_ranges(raw, word_count=4)
-        self.assertEqual(result, [(0, 3)])
+    def test_incomplete_coverage_rejected(self):
+        raw = '[[0, 1]]'  # 只覆盖 0-1，尾 2-3 未覆盖 → 违约，必须拒绝
+        with self.assertRaises(AISegmentationError):
+            _parse_index_ranges(raw, word_count=4)
 
     def test_code_fence_wrapped(self):
         raw = '```json\n[[0, 2]]\n```'
@@ -603,13 +608,18 @@ class CuesFromIndexRangesTests(unittest.TestCase):
         self.assertEqual(cues[0].text, 'w0 w1 w2')
         self.assertEqual(cues[1].text, 'w3 w4 w5')
 
-    def test_out_of_bounds_skipped_with_warning(self):
+    # 原用例断言越界范围只 warning + continue（静默丢内容）。已按审计结论改为整批拒绝：
+    # "部分字幕消失"比整批降级更糟，降级至少保证内容完整。空文本区间仍然跳过。
+    def test_out_of_bounds_rejected(self):
         words = [_make_word('hello', 0, 0.5)]
         ranges = [(0, 0), (-1, 0), (0, 5)]
-        logger = MagicMock()
-        cues = _cues_from_index_ranges(ranges, words, 'whisper', logger=logger)
-        self.assertEqual(len(cues), 1)  # 只有 (0,0) 有效
-        self.assertEqual(logger.warning.call_count, 2)  # 两次越界警告
+        with self.assertRaises(AISegmentationError):
+            _cues_from_index_ranges(ranges, words, 'whisper', logger=MagicMock())
+
+    def test_out_of_bounds_end_rejected(self):
+        words = [_make_word('hello', 0, 0.5)]
+        with self.assertRaises(AISegmentationError):
+            _cues_from_index_ranges([(0, 5)], words, 'whisper')
 
     def test_empty_text_skipped(self):
         words = [_make_word('', 0, 0.5)]
@@ -773,3 +783,45 @@ class EnforceRhythmBoundaryGuardTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class CreateClientModelPropagationTests(unittest.TestCase):
+    """P1 回归：_create_client 必须把 resolved model 透传进 client config。
+
+    启用兜底后 FallbackChatClient 以端点配置的 model 覆盖调用方 model；
+    若这里缺 OPENAI_MODEL_NAME，分段请求会被替换成默认 gpt-3.5-turbo，
+    在仅支持其它模型的端点上直接失败。
+    """
+
+    def _segmenter(self, **kw):
+        cfg = AISegmentationConfig.from_app_config(_base_app_config(**kw))
+        return AISegmenter(cfg, logger=MagicMock())
+
+    def test_client_config_includes_resolved_model(self):
+        seg = self._segmenter(AI_SEGMENTATION_MODEL_NAME='seg-model',
+                              AI_SEGMENTATION_API_KEY='sk-seg',
+                              AI_SEGMENTATION_BASE_URL='https://seg.example/v1')
+        captured = {}
+
+        def _fake_get_openai_client(cfg):
+            captured['cfg'] = dict(cfg)
+            return MagicMock()
+
+        with patch('modules.ai_segmentation.get_openai_client', side_effect=_fake_get_openai_client):
+            seg._create_client()
+
+        self.assertEqual(captured['cfg']['OPENAI_MODEL_NAME'], 'seg-model')
+
+    def test_client_config_inherits_global_model_when_seg_model_empty(self):
+        # AI_SEGMENTATION_MODEL_NAME 留空时 resolved_model_name 继承全局 OPENAI_MODEL_NAME
+        seg = self._segmenter(AI_SEGMENTATION_API_KEY='sk-seg')
+        captured = {}
+
+        def _fake_get_openai_client(cfg):
+            captured['cfg'] = dict(cfg)
+            return MagicMock()
+
+        with patch('modules.ai_segmentation.get_openai_client', side_effect=_fake_get_openai_client):
+            seg._create_client()
+
+        self.assertEqual(captured['cfg']['OPENAI_MODEL_NAME'], 'gpt-4o')

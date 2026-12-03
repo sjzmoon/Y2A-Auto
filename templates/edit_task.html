@@ -104,8 +104,8 @@
                                     </div>
                                 {% endif %}
                                 
-                                {% for content_type, result in [('标题', moderation.title), ('描述', moderation.description)] %}
-                                    {% if result and result.details %}
+                                {% for content_type, result in [('标题', moderation.title), ('描述', moderation.description), ('封面', moderation.cover)] %}
+                                    {% if result and result.details and (content_type != '封面' or not result.get('pass', False)) %}
                                     <div class="moderation-item">
                                             <h6><i class="bi bi-exclamation-triangle"></i> {{ content_type }}问题:</h6>
                                             <div class="list-group list-group-flush" role="list">{%- for detail in result.details %}
@@ -173,7 +173,7 @@
             <!-- 右侧编辑表单 -->
             <div class="col-md-8">
                 <form method="post" action="{{ url_for('edit_task', task_id=task.id) }}" id="task-edit-form">
-                    <input type="hidden" name="action" value="save_metadata">
+                    <input type="hidden" name="default_action" value="save_metadata">
                     <div class="card mb-4">
                         <div class="card-header">
                             编辑视频信息
@@ -329,7 +329,7 @@
                     <div class="d-flex flex-wrap gap-2 justify-content-between align-items-center">
                         <div class="d-flex flex-wrap gap-2">
                             <button type="submit" class="btn btn-primary">
-                                <i class="bi bi-floppy me-1"></i> 保存修改
+                                <i class="bi bi-save me-1"></i> 保存修改
                             </button>
                             <button type="submit" name="action" value="force_upload" class="btn btn-success" {% if not can_upload %}disabled{% endif %}>
                                 <i class="bi bi-cloud-upload me-1"></i> 上传到{{ '双平台' if (upload_target|default('acfun')) == 'both' else ('bilibili' if (upload_target|default('acfun')) == 'bilibili' else 'AcFun') }}
@@ -473,7 +473,7 @@
             toggleCoverModeBtn.addEventListener('click', function() {
                 const newMode = coverModeSwitch.checked ? 'crop' : 'pad';
                 
-                fetch('/settings/update_cover_mode', {
+                fetch('{{ url_for("update_cover_mode") }}', {
                     method: 'POST',
                     headers: {
                         'Content-Type': 'application/json',
